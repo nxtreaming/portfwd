@@ -115,6 +115,10 @@ static uint32_t addr_hash(const union sockaddr_inx *addr) {
     return 0;
 }
 
+static inline size_t conn_limit_bucket_index(const union sockaddr_inx *addr) {
+    return (size_t)(addr_hash(addr) % CONN_LIMIT_HASH_SIZE);
+}
+
 static int set_sock_buffers(int sockfd) {
     int sz = g_sockbuf_cap_runtime;
     int ret = 0;
@@ -312,8 +316,8 @@ static bool check_connection_limit(const union sockaddr_inx *addr) {
 
     /* Check per-IP limit if configured */
     if (g_conn_limiter.max_per_ip > 0) {
-        uint32_t hash = addr_hash(addr);
-        struct conn_limit_entry *entry = &g_conn_limiter.entries[hash];
+        size_t bucket = conn_limit_bucket_index(addr);
+        struct conn_limit_entry *entry = &g_conn_limiter.entries[bucket];
         time_t now = time(NULL);
 
         /* Check if this is the same IP or a hash collision */
@@ -362,8 +366,8 @@ static void release_connection_limit(const union sockaddr_inx *addr) {
 
     /* Update per-IP count if configured */
     if (g_conn_limiter.max_per_ip > 0) {
-        uint32_t hash = addr_hash(addr);
-        struct conn_limit_entry *entry = &g_conn_limiter.entries[hash];
+        size_t bucket = conn_limit_bucket_index(addr);
+        struct conn_limit_entry *entry = &g_conn_limiter.entries[bucket];
 
         if (entry->count > 0 && is_sockaddr_inx_equal(&entry->addr, addr)) {
             entry->count--;
