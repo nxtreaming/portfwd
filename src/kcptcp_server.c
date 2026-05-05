@@ -111,6 +111,10 @@ static void kcp_map_safe_free(struct kcp_map_safe *cmap);
 static struct proxy_conn *kcp_map_safe_get(struct kcp_map_safe *cmap, uint32_t conv);
 static int kcp_map_safe_put(struct kcp_map_safe *cmap, uint32_t conv, struct proxy_conn *c);
 static void kcp_map_safe_del(struct kcp_map_safe *cmap, uint32_t conv);
+static int server_outer_unwrap_packet(const struct cfg_server *cfg, struct list_head *conns,
+                                      const union sockaddr_inx *peer, const uint8_t *packet,
+                                      size_t packet_len, uint8_t *inner, size_t *inner_len,
+                                      struct proxy_conn **matched_conn);
 static uint32_t generate_secure_conv(void);
 static bool rate_limit_check_addr(const union sockaddr_inx *addr);
 static bool conn_limit_check(const union sockaddr_inx *addr);
@@ -458,6 +462,44 @@ static void kcp_map_safe_del(struct kcp_map_safe *cmap, uint32_t conv) {
     pthread_rwlock_unlock(&cmap->lock);
 }
 
+static int server_outer_unwrap_packet(const struct cfg_server *cfg, struct list_head *conns,
+                                      const union sockaddr_inx *peer, const uint8_t *packet,
+                                      size_t packet_len, uint8_t *inner, size_t *inner_len,
+                                      struct proxy_conn **matched_conn) {
+    if (!cfg || !conns || !peer || !packet || !inner || !inner_len)
+        return -1;
+    if (matched_conn)
+        *matched_conn = NULL;
+
+    size_t cap = *inner_len;
+    size_t ilen = cap;
+    if (outer_unwrap(cfg->psk, packet, packet_len, inner, &ilen) == 0) {
+        *inner_len = ilen;
+        return 0;
+    }
+
+    struct proxy_conn *c;
+    list_for_each_entry(c, conns, list) {
+        if (!c->has_session_key || !is_sockaddr_inx_equal(peer, &c->peer_addr))
+            continue;
+
+        ilen = cap;
+        if (outer_unwrap(c->session_key, packet, packet_len, inner, &ilen) != 0)
+            continue;
+        if (ilen < 24)
+            continue;
+        if (ikcp_getconv((const char *)inner) != c->conv)
+            continue;
+
+        *inner_len = ilen;
+        if (matched_conn)
+            *matched_conn = c;
+        return 0;
+    }
+
+    return -1;
+}
+
 static int handle_system_error(const char *operation, int error_code) {
     if (!operation)
         return -1;
@@ -683,14 +725,16 @@ int main(int argc, char **argv) {
                         continue;
                     }
 
-                    /* Outer unwrap first: all incoming UDP packets are obfuscated with PSK */
+                    /* Outer unwrap: handshakes use PSK, established KCP uses session keys. */
                     if (!cfg.has_psk) {
                         continue;
                     }
                     uint8_t inner[2048];
                     size_t ilen = sizeof(inner);
-                    if (outer_unwrap(cfg.psk, (const uint8_t *)obuf, (size_t)rn, inner, &ilen) !=
-                        0) {
+                    struct proxy_conn *unwrapped_conn = NULL;
+                    if (server_outer_unwrap_packet(&cfg, &conns, &ra, (const uint8_t *)obuf,
+                                                   (size_t)rn, inner, &ilen,
+                                                   &unwrapped_conn) != 0) {
                         /* Not our traffic; drop */
                         continue;
                     }
@@ -784,8 +828,8 @@ int main(int argc, char **argv) {
                             }
                             nc->conv = conv_try;
 
-                            /* Derive session key if PSK provided */
-                            if (cfg.has_psk && kcptcp_deterministic_conv_enabled()) {
+                            /* Derive the per-session outer key for post-handshake KCP packets. */
+                            if (cfg.has_psk) {
                                 if (derive_session_key_from_psk((const uint8_t *)cfg.psk,
                                                                 nc->hs_token, nc->conv,
                                                                 nc->session_key) == 0) {
@@ -804,6 +848,7 @@ int main(int argc, char **argv) {
                                 } else {
                                     P_LOG_ERR("session key derivation failed");
                                     close(ts);
+                                    conn_limit_release(&ra);
                                     conn_pool_release(&g_conn_pool, nc);
                                     continue;
                                 }
@@ -946,9 +991,15 @@ int main(int argc, char **argv) {
                         continue;
                     }
                     uint32_t conv = ikcp_getconv((const char *)inner);
-                    struct proxy_conn *c = kcp_map_safe_get(&cmap, conv);
+                    struct proxy_conn *c =
+                        unwrapped_conn ? unwrapped_conn : kcp_map_safe_get(&cmap, conv);
                     if (!c) {
                         P_LOG_WARN("drop UDP for unknown conv=%u from %s", conv,
+                                   sockaddr_to_string(&ra));
+                        continue;
+                    }
+                    if (c->has_session_key && !unwrapped_conn) {
+                        P_LOG_WARN("drop PSK-wrapped UDP for established conv=%u from %s", conv,
                                    sockaddr_to_string(&ra));
                         continue;
                     }

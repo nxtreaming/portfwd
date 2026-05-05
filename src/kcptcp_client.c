@@ -144,6 +144,9 @@ static int handle_udp_receive(struct client_ctx *ctx, struct proxy_conn *c, char
                               size_t ubuf_size, bool *fed_kcp);
 static int handle_kcp_to_tcp(struct client_ctx *ctx, struct proxy_conn *c, char *payload, int plen);
 static int validate_udp_source(struct proxy_conn *c, const struct sockaddr_storage *rss);
+static int client_outer_unwrap_packet(struct client_ctx *ctx, struct proxy_conn *c,
+                                      const uint8_t *packet, size_t packet_len, uint8_t *inner,
+                                      size_t *inner_len);
 
 static void client_handle_accept(struct client_ctx *ctx);
 static void client_handle_udp_events(struct client_ctx *ctx, struct proxy_conn *c, uint32_t evmask);
@@ -456,6 +459,33 @@ static int validate_udp_source(struct proxy_conn *c, const struct sockaddr_stora
     return 0;
 }
 
+static int client_outer_unwrap_packet(struct client_ctx *ctx, struct proxy_conn *c,
+                                      const uint8_t *packet, size_t packet_len, uint8_t *inner,
+                                      size_t *inner_len) {
+    if (!ctx || !c || !packet || !inner || !inner_len)
+        return -1;
+
+    size_t cap = *inner_len;
+    if (c->kcp_ready) {
+        if (!c->has_session_key)
+            return -1;
+        size_t ilen = cap;
+        if (outer_unwrap(c->session_key, packet, packet_len, inner, &ilen) == 0) {
+            *inner_len = ilen;
+            return 0;
+        }
+        return -1;
+    }
+
+    size_t ilen = cap;
+    if (outer_unwrap(ctx->cfg->psk, packet, packet_len, inner, &ilen) == 0) {
+        *inner_len = ilen;
+        return 0;
+    }
+
+    return -1;
+}
+
 /* Handle stealth handshake response */
 static int handle_stealth_handshake_response(struct client_ctx *ctx, struct proxy_conn *c,
                                              const char *buf, size_t len) {
@@ -639,10 +669,11 @@ static int handle_udp_receive(struct client_ctx *ctx, struct proxy_conn *c, char
             continue; /* Drop packet and continue */
         }
 
-        /* Outer unwrap: all incoming UDP packets are obfuscated with PSK */
+        /* Outer unwrap: handshake uses PSK, established KCP uses the session key. */
         uint8_t inner[2048];
         size_t ilen = sizeof(inner);
-        if (outer_unwrap(ctx->cfg->psk, (const uint8_t *)ubuf, (size_t)rn, inner, &ilen) != 0) {
+        if (client_outer_unwrap_packet(ctx, c, (const uint8_t *)ubuf, (size_t)rn, inner, &ilen) !=
+            0) {
             /* Drop silently: could be noise/spoof */
             continue;
         }
