@@ -46,6 +46,7 @@
 #define HIGH_WATER_MARK_PERCENT 95
 #define MAX_EVICTION_ATTEMPTS 5
 #define TIME_GAP_WARNING_THRESHOLD_SEC 120
+#define ERR_LOG_INTERVAL_SEC 10
 
 /* Compiler optimization hints */
 #ifndef likely
@@ -72,8 +73,8 @@
 #define UDP_PROXY_DGRAM_CAP 1472
 #endif
 
-#if (UDP_PROXY_DGRAM_CAP <= 0) || (UDP_PROXY_DGRAM_CAP > 1472)
-#error "UDP_PROXY_DGRAM_CAP must be between 1 and 1472."
+#if (UDP_PROXY_DGRAM_CAP <= 0) || (UDP_PROXY_DGRAM_CAP > 65507)
+#error "UDP_PROXY_DGRAM_CAP must be between 1 and 65507."
 #endif
 
 #ifndef UDP_PROXY_BATCH_SZ
@@ -94,6 +95,8 @@ static int g_conn_pool_capacity = UDP_PROXY_MAX_CONNS;
 static int g_batch_sz_runtime = UDP_PROXY_BATCH_SZ;
 #endif
 static LIST_HEAD(g_lru_list);
+static struct epoll_event *g_pending_evs;
+static int g_pending_nevs;
 static time_t g_now_ts;
 static unsigned int (*bucket_index_fun)(const union sockaddr_inx *);
 static struct {
@@ -106,6 +109,9 @@ static struct {
     uint64_t packets_dropped;  /* Packets dropped due to send failures */
     uint64_t send_errors;      /* Additional send error tracking */
     uint64_t recv_errors;      /* Receive error tracking */
+    uint64_t soft_errors;      /* ICMP-induced errors on server sockets (session kept) */
+    uint64_t packets_truncated; /* Datagrams larger than UDP_PROXY_DGRAM_CAP, dropped */
+    uint64_t per_ip_rejected;  /* New sessions refused by -i limit */
     time_t start_time;         /* Process start time for metrics */
     uint64_t last_stats_time;  /* Last time stats were printed */
 } g_stats = {0};
@@ -121,6 +127,7 @@ static void handle_client_data(int listen_sock, int epfd, struct mmsghdr *c_msgs
 static void handle_client_data(int listen_sock, int epfd);
 #endif
 static void proxy_conn_put(struct proxy_conn *conn, int epfd);
+static inline void format_client_addr(const union sockaddr_inx *addr, char *buf, size_t bufsize);
 
 static inline ssize_t udp_send_retry(int sock, const void *buf, size_t len) {
     if (sock < 0) {
@@ -347,6 +354,9 @@ static void print_statistics(time_t start_time) {
     P_LOG_INFO("  Packets dropped: %" PRIu64, g_stats.packets_dropped);
     P_LOG_INFO("  Send errors: %" PRIu64, g_stats.send_errors);
     P_LOG_INFO("  Receive errors: %" PRIu64, g_stats.recv_errors);
+    P_LOG_INFO("  Soft (ICMP) errors: %" PRIu64, g_stats.soft_errors);
+    P_LOG_INFO("  Truncated datagrams dropped: %" PRIu64, g_stats.packets_truncated);
+    P_LOG_INFO("  Sessions refused by per-IP limit: %" PRIu64, g_stats.per_ip_rejected);
     P_LOG_INFO("  Hash collisions: %" PRIu64 " (avg probe: %.2f)", g_stats.hash_collisions,
                g_stats.packets_processed > 0 ? (double)g_stats.hash_collisions / g_stats.packets_processed : 0.0);
     P_LOG_INFO("  Active connections: %u/%u", conn_tbl_len, (unsigned)g_conn_pool.capacity);
@@ -447,6 +457,81 @@ static inline bool is_wouldblock(int e) {
 
 static inline bool is_temporary_errno(int e) {
     return likely(e == EINTR) || is_wouldblock(e);
+}
+
+/* Errors reported on a connected UDP socket that come from ICMP feedback or
+ * transient local conditions. The socket stays usable, so the session is kept. */
+static inline bool is_soft_udp_errno(int e) {
+    switch (e) {
+    case ECONNREFUSED:
+    case EHOSTUNREACH:
+    case ENETUNREACH:
+    case EHOSTDOWN:
+    case ENETDOWN:
+    case EPERM:
+    case EACCES:
+    case EMSGSIZE:
+    case ENOBUFS:
+    case ENOMEM:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static inline bool log_ratelimit_ok(time_t *last) {
+    time_t now = cached_now_seconds();
+    if (*last != 0 && now >= *last && now - *last < ERR_LOG_INTERVAL_SEC)
+        return false;
+    *last = now;
+    return true;
+}
+
+static void warn_conn_error(struct proxy_conn *conn, const char *what, int err) {
+    char s_addr[INET6_ADDRSTRLEN];
+    if (!log_ratelimit_ok(&conn->last_addr_warn))
+        return;
+    format_client_addr(&conn->cli_addr, s_addr, sizeof(s_addr));
+    P_LOG_WARN("%s for %s:%d: %s (session kept, further errors suppressed for %ds)", what,
+               s_addr, ntohs(*port_of_sockaddr(&conn->cli_addr)), strerror(err),
+               ERR_LOG_INTERVAL_SEC);
+}
+
+static void note_truncated(const char *from, const union sockaddr_inx *addr) {
+    static time_t last_warn;
+    char s_addr[INET6_ADDRSTRLEN] = "?";
+    g_stats.packets_truncated++;
+    g_stats.packets_dropped++;
+    if (!log_ratelimit_ok(&last_warn))
+        return;
+    if (addr && (addr->sa.sa_family == AF_INET || addr->sa.sa_family == AF_INET6))
+        format_client_addr(addr, s_addr, sizeof(s_addr));
+    P_LOG_WARN("Dropped datagram from %s (%s) larger than %d bytes (total dropped: %" PRIu64
+               "). Lower the tunnel MTU or rebuild with a larger -DUDP_PROXY_DGRAM_CAP.",
+               from, s_addr, UDP_PROXY_DGRAM_CAP, g_stats.packets_truncated);
+}
+
+static void note_send_failure(struct proxy_conn *conn, const char *what, int err) {
+    g_stats.packets_dropped++;
+    if (is_wouldblock(err) || err == EINTR)
+        return;
+    g_stats.send_errors++;
+    warn_conn_error(conn, what, err);
+}
+
+/* Returns false if the server socket is unusable and the session must be closed. */
+static bool consume_server_sock_error(struct proxy_conn *conn) {
+    int err = 0;
+    socklen_t len = sizeof(err);
+    if (getsockopt(conn->svr_sock, SOL_SOCKET, SO_ERROR, &err, &len) < 0)
+        return false;
+    if (err == 0)
+        return true;
+    if (!is_soft_udp_errno(err))
+        return false;
+    g_stats.soft_errors++;
+    warn_conn_error(conn, "server socket error", err);
+    return true;
 }
 
 static inline size_t align_up(size_t n, size_t align) {
@@ -599,6 +684,33 @@ static inline void touch_proxy_conn(struct proxy_conn *conn) {
     }
 }
 
+/* Refresh both the idle timestamp and the LRU position. The expiry sweep stops at
+ * the first non-expired LRU entry, so LRU order must follow last_active in both
+ * directions; otherwise a server-active session at the head hides expired ones. */
+static inline void proxy_conn_mark_active(struct proxy_conn *conn) {
+    touch_proxy_conn(conn);
+    if (g_lru_list.prev != &conn->lru)
+        list_move_tail(&conn->lru, &g_lru_list);
+}
+
+static inline bool is_same_ip(const union sockaddr_inx *a, const union sockaddr_inx *b) {
+    if (a->sa.sa_family != b->sa.sa_family)
+        return false;
+    if (a->sa.sa_family == AF_INET)
+        return a->sin.sin_addr.s_addr == b->sin.sin_addr.s_addr;
+    return memcmp(&a->sin6.sin6_addr, &b->sin6.sin6_addr, sizeof(struct in6_addr)) == 0;
+}
+
+static unsigned count_sessions_from_ip(const union sockaddr_inx *addr) {
+    struct proxy_conn *conn;
+    unsigned n = 0;
+    list_for_each_entry(conn, &g_lru_list, lru) {
+        if (is_same_ip(addr, &conn->cli_addr))
+            n++;
+    }
+    return n;
+}
+
 static struct proxy_conn *proxy_conn_get_or_create(const union sockaddr_inx *cli_addr, int epfd) {
     if (!cli_addr) {
         P_LOG_WARN("proxy_conn_get_or_create: NULL client address");
@@ -623,19 +735,29 @@ static struct proxy_conn *proxy_conn_get_or_create(const union sockaddr_inx *cli
         if (is_sockaddr_inx_equal(cli_addr, &conn->cli_addr)) {
             if (chain_len > 1)
                 g_stats.hash_collisions += (chain_len - 1);
-            touch_proxy_conn(conn);
-            /* Move to end of LRU list (most recently used) */
-            if (!list_empty(&conn->lru)) {
-                list_del(&conn->lru);
-                list_add_tail(&conn->lru, &g_lru_list);
-            }
+            proxy_conn_mark_active(conn);
             return conn;
         }
     }
+    /* list_for_each_entry leaves conn pointing at the chain head's container */
+    conn = NULL;
 
     /* Track collisions for new connection insertion */
     if (chain_len > 0)
         g_stats.hash_collisions += chain_len;
+
+    static time_t last_create_warn;
+
+    if (g_cfg.max_per_ip_connections > 0 &&
+        count_sessions_from_ip(cli_addr) >= (unsigned)g_cfg.max_per_ip_connections) {
+        g_stats.per_ip_rejected++;
+        if (log_ratelimit_ok(&last_create_warn)) {
+            format_client_addr(cli_addr, s_addr, sizeof(s_addr));
+            P_LOG_WARN("Per-IP session limit (%d) reached for %s, dropping new session from port %d",
+                       g_cfg.max_per_ip_connections, s_addr, ntohs(*port_of_sockaddr(cli_addr)));
+        }
+        return NULL;
+    }
 
     bool reserved_slot = false;
     int eviction_attempts = 0;
@@ -678,7 +800,8 @@ static struct proxy_conn *proxy_conn_get_or_create(const union sockaddr_inx *cli
     /* Create server socket with proper error handling */
     svr_sock = socket(g_cfg.dst_addr.sa.sa_family, SOCK_DGRAM, 0);
     if (svr_sock < 0) {
-        P_LOG_ERR("socket(svr_sock): %s", strerror(errno));
+        if (log_ratelimit_ok(&last_create_warn))
+            P_LOG_ERR("socket(svr_sock): %s", strerror(errno));
         goto err;
     }
 
@@ -686,8 +809,9 @@ static struct proxy_conn *proxy_conn_get_or_create(const union sockaddr_inx *cli
     set_socket_buffers(svr_sock, g_sockbuf_cap_runtime);
 
     if (connect(svr_sock, (struct sockaddr *)&g_cfg.dst_addr, sizeof_sockaddr(&g_cfg.dst_addr)) != 0) {
-        P_LOG_WARN("Connection failed: %s", strerror(errno));
-        goto err;
+        if (log_ratelimit_ok(&last_create_warn))
+            P_LOG_WARN("Connection failed: %s", strerror(errno));
+        goto err_unlock;
     }
     set_nonblock(svr_sock);
 
@@ -741,6 +865,13 @@ err:
 static void release_proxy_conn(struct proxy_conn *conn, int epfd) {
     if (!conn)
         return;
+
+    /* The pool reuses freed slots immediately (LIFO), so any not-yet-dispatched
+     * event in the current epoll batch that points here must be invalidated. */
+    for (int k = 0; k < g_pending_nevs; k++) {
+        if (g_pending_evs[k].data.ptr == conn)
+            g_pending_evs[k].data.ptr = NULL;
+    }
 
     list_del(&conn->list);
     conn_tbl_len--;
@@ -879,6 +1010,11 @@ static void handle_client_data(int lsn_sock, int epfd) {
                 union sockaddr_inx *sa = (union sockaddr_inx *)c_msgs[i].msg_hdr.msg_name;
                 size_t packet_len = c_msgs[i].msg_len;
 
+                if (unlikely(c_msgs[i].msg_hdr.msg_flags & MSG_TRUNC)) {
+                    note_truncated("client", sa);
+                    continue;
+                }
+
                 if (unlikely(!validate_packet(c_bufs[i], packet_len, sa))) {
                     continue;
                 }
@@ -889,14 +1025,11 @@ static void handle_client_data(int lsn_sock, int epfd) {
 
                 proxy_conn_hold(conn);  /* Hold reference for this operation */
                 conn->client_packets++;
-                touch_proxy_conn(conn);
 
                 /* Direct send, no backlog buffering */
                 ssize_t wr = udp_send_retry(conn->svr_sock, c_bufs[i], packet_len);
                 if (wr < 0) {
-                    g_stats.packets_dropped++;
-                    if (!is_wouldblock(errno))
-                        log_if_unexpected_errno("send(server)");
+                    note_send_failure(conn, "send(server)", errno);
                 } else {
                     g_stats.bytes_processed += (size_t)wr;
                 }
@@ -935,14 +1068,11 @@ static void handle_client_data(int lsn_sock, int epfd) {
 
     proxy_conn_hold(conn);  /* Hold reference for this operation */
     conn->client_packets++;
-    touch_proxy_conn(conn);
 
     /* Direct send, no backlog buffering */
     ssize_t wr = udp_send_retry(conn->svr_sock, buffer, r);
     if (wr < 0) {
-        g_stats.packets_dropped++;
-        if (!is_wouldblock(errno))
-            log_if_unexpected_errno("send(server)");
+        note_send_failure(conn, "send(server)", errno);
     } else {
         g_stats.bytes_processed += (size_t)wr;
     }
@@ -981,6 +1111,8 @@ static void handle_server_data(struct proxy_conn *conn, int lsn_sock, int epfd) 
     for (int iterations = 0; iterations < max_iterations; iterations++) {
         for (int i = 0; i < ncap; i++) {
             iovs[i].iov_len = UDP_PROXY_DGRAM_CAP;
+            msgs[i].msg_hdr.msg_iov = &iovs[i];
+            msgs[i].msg_hdr.msg_iovlen = 1;
             msgs[i].msg_hdr.msg_name = NULL;
             msgs[i].msg_hdr.msg_namelen = 0;
         }
@@ -988,8 +1120,14 @@ static void handle_server_data(struct proxy_conn *conn, int lsn_sock, int epfd) 
         int n = recvmmsg(conn->svr_sock, msgs, ncap, 0, NULL);
         if (n <= 0) {
             if (n < 0) {
-                if (is_temporary_errno(errno)) {
+                int e = errno;
+                if (is_temporary_errno(e))
                     break; /* drained */
+                if (is_soft_udp_errno(e)) {
+                    /* pending ICMP error was consumed; socket is still usable */
+                    g_stats.soft_errors++;
+                    warn_conn_error(conn, "recvmmsg(server)", e);
+                    continue;
                 }
                 log_if_unexpected_errno("recvmmsg(server)");
                 /* fatal error on server socket: close session */
@@ -1000,38 +1138,48 @@ static void handle_server_data(struct proxy_conn *conn, int lsn_sock, int epfd) 
 
         g_now_ts = monotonic_seconds();
         conn->server_packets += n;
-        touch_proxy_conn(conn);
+        proxy_conn_mark_active(conn);
 
+        int m = 0;
         for (int i = 0; i < n; i++) {
-            msgs[i].msg_hdr.msg_name = &conn->cli_addr;
-            msgs[i].msg_hdr.msg_namelen = (socklen_t)sizeof_sockaddr(&conn->cli_addr);
+            if (unlikely(msgs[i].msg_hdr.msg_flags & MSG_TRUNC)) {
+                note_truncated("server", &conn->cli_addr);
+                continue;
+            }
             iovs[i].iov_len = msgs[i].msg_len;
+            if (m != i)
+                msgs[m] = msgs[i];
+            msgs[m].msg_hdr.msg_name = &conn->cli_addr;
+            msgs[m].msg_hdr.msg_namelen = (socklen_t)sizeof_sockaddr(&conn->cli_addr);
+            m++;
         }
-        int remaining = n;
+        g_stats.packets_processed += n;
+
+        int remaining = m;
         struct mmsghdr *msgp = msgs;
         int total_sent = 0;
-        do {
+        while (remaining > 0) {
             int sent = sendmmsg(lsn_sock, msgp, remaining, 0);
-            if (sent < 0) {
-                if (is_temporary_errno(errno))
-                    break;
-                format_client_addr(&conn->cli_addr, s_addr, sizeof(s_addr));
-                P_LOG_WARN("sendmmsg(client) FAILED for %s:%d: %s, sent=%d/%d, remaining=%d",
-                           s_addr, ntohs(*port_of_sockaddr(&conn->cli_addr)),
-                           strerror(errno), total_sent, n, remaining);
+            if (sent <= 0) {
+                int e = sent < 0 ? errno : EAGAIN;
+                if (!is_temporary_errno(e)) {
+                    g_stats.send_errors++;
+                    if (log_ratelimit_ok(&conn->last_addr_warn)) {
+                        format_client_addr(&conn->cli_addr, s_addr, sizeof(s_addr));
+                        P_LOG_WARN("sendmmsg(client) FAILED for %s:%d: %s, sent=%d/%d, dropped=%d",
+                                   s_addr, ntohs(*port_of_sockaddr(&conn->cli_addr)),
+                                   strerror(e), total_sent, m, remaining);
+                    }
+                }
+                g_stats.packets_dropped += (uint64_t)remaining;
                 break;
             }
-            if (sent == 0) {
-                format_client_addr(&conn->cli_addr, s_addr, sizeof(s_addr));
-                P_LOG_WARN("sendmmsg(client) sent 0 packets for %s:%d, sent=%d/%d, remaining=%d",
-                           s_addr, ntohs(*port_of_sockaddr(&conn->cli_addr)),
-                           total_sent, n, remaining);
-                break;
-            }
+            for (int k = 0; k < sent; k++)
+                g_stats.bytes_processed += msgp[k].msg_len;
             total_sent += sent;
             remaining -= sent;
             msgp += sent;
-        } while (remaining > 0);
+        }
     }
     return;
 #else
@@ -1043,6 +1191,11 @@ static void handle_server_data(struct proxy_conn *conn, int lsn_sock, int epfd) 
         if (r < 0) {
             if (is_temporary_errno(errno))
                 break;
+            if (is_soft_udp_errno(errno)) {
+                g_stats.soft_errors++;
+                warn_conn_error(conn, "recv(server)", errno);
+                continue;
+            }
             log_if_unexpected_errno("recv(server)");
             proxy_conn_put(conn, epfd);
             break;
@@ -1050,17 +1203,15 @@ static void handle_server_data(struct proxy_conn *conn, int lsn_sock, int epfd) 
 
         g_now_ts = monotonic_seconds();
         conn->server_packets++;
-        touch_proxy_conn(conn);
+        g_stats.packets_processed++;
+        proxy_conn_mark_active(conn);
 
         ssize_t wr = sendto(lsn_sock, buffer, r, 0, (struct sockaddr *)&conn->cli_addr,
                             sizeof_sockaddr(&conn->cli_addr));
-        if (wr < 0) {
-            char s_addr[INET6_ADDRSTRLEN];
-            format_client_addr(&conn->cli_addr, s_addr, sizeof(s_addr));
-            P_LOG_WARN("sendto(client) FAILED for %s:%d: %s, packet_size=%d",
-                       s_addr, ntohs(*port_of_sockaddr(&conn->cli_addr)),
-                       strerror(errno), r);
-        }
+        if (wr < 0)
+            note_send_failure(conn, "sendto(client)", errno);
+        else
+            g_stats.bytes_processed += (size_t)wr;
 
         if (r < (int)sizeof(buffer))
             break;
@@ -1225,8 +1376,8 @@ int main(int argc, char *argv[]) {
             break;
         case 'i': {
             unsigned long v;
-            if (parse_ulong_opt(optarg, "-i", &v, 1, ULONG_MAX, g_cfg.max_per_ip_connections))
-                g_cfg.max_per_ip_connections = (unsigned)v;
+            if (parse_ulong_opt(optarg, "-i", &v, 1, INT_MAX, g_cfg.max_per_ip_connections))
+                g_cfg.max_per_ip_connections = (int)v;
             break;
         }
         case 'S': {
@@ -1438,9 +1589,15 @@ int main(int argc, char *argv[]) {
             goto cleanup;
         }
 
+        g_pending_evs = events;
+        g_pending_nevs = nfds;
+
         for (i = 0; i < nfds; i++) {
             struct epoll_event *evp = &events[i];
             struct proxy_conn *conn;
+
+            if (!evp->data.ptr)
+                continue; /* session released earlier in this batch */
 
             if (evp->data.ptr == &magic_listener) {
                 if (evp->events & (EPOLLERR | EPOLLHUP)) {
@@ -1459,14 +1616,18 @@ int main(int argc, char *argv[]) {
                 /* Safety check: connection should have ref_count >= 1 */
                 if (unlikely(conn->ref_count < 1)) {
                     char s_addr[INET6_ADDRSTRLEN] = "unknown";
-                    if (conn->svr_sock >= 0)
+                    if (conn->cli_addr.sa.sa_family == AF_INET ||
+                        conn->cli_addr.sa.sa_family == AF_INET6)
                         format_client_addr(&conn->cli_addr, s_addr, sizeof(s_addr));
                     P_LOG_WARN("Event for connection with invalid ref_count=%d (%s). Skipping.",
                                conn->ref_count, s_addr);
                     continue;
                 }
 
-                if (evp->events & (EPOLLERR | EPOLLHUP)) {
+                /* EPOLLERR on a connected UDP socket is normally an ICMP error
+                 * (e.g. port unreachable); clear it and keep the session. */
+                if ((evp->events & EPOLLHUP) ||
+                    ((evp->events & EPOLLERR) && !consume_server_sock_error(conn))) {
                     proxy_conn_hold(conn);
                     proxy_conn_put(conn, epfd);
                     continue;
@@ -1477,6 +1638,7 @@ int main(int argc, char *argv[]) {
                     handle_server_data(conn, listen_sock, epfd);
             }
         }
+        g_pending_nevs = 0;
     }
 
 cleanup:
