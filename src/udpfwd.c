@@ -1310,9 +1310,9 @@ static void show_help(const char *prog) {
                UDP_PROXY_SOCKBUF_CAP);
     P_LOG_INFO("  -C <max_conns>   maximum tracked UDP sessions (default: %d)",
                UDP_PROXY_MAX_CONNS);
-    P_LOG_INFO("  -B <batch>       Linux recvmmsg/sendmmsg batch size (1..32, "
+    P_LOG_INFO("  -B <batch>       Linux recvmmsg/sendmmsg batch size (1..%d, "
                "default: %d)",
-               UDP_PROXY_BATCH_SZ);
+               UDP_PROXY_BATCH_SZ, UDP_PROXY_BATCH_SZ);
     P_LOG_INFO("  -H <size>        hash table size (default: %d, recommend >= "
                "max_conns)",
                DEFAULT_HASH_TABLE_SIZE);
