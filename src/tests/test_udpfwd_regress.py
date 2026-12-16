@@ -92,8 +92,9 @@ def test_fd_leak_on_connect_failure():
         after = fwd.fd_count()
         c.close()
     finally:
-        fwd.stop()
+        out = fwd.stop()
     assert after - before <= 2, "fd count grew from %d to %d" % (before, after)
+    assert "Active connections: 0/" in out, "failed connect consumed a session slot"
 
 
 def test_icmp_error_keeps_session():
@@ -208,7 +209,8 @@ def test_full_pool_evicts_lru():
     clients = [client() for _ in range(65)]
     try:
         # Refresh client 0 so client 1 must be evicted to admit client 64.
-        for i in [*range(64), 0, 64, 0]:
+        # Re-admit evicted clients 1 and 2; client 0 should still be active.
+        for i in [*range(64), 0, 64, 1, 2, 0]:
             payload = str(i).encode()
             clients[i].sendto(payload, fwd.addr())
             assert srv.recvfrom(1024)[0] == payload, "wrong upstream payload"
@@ -219,7 +221,8 @@ def test_full_pool_evicts_lru():
         out = fwd.stop()
         srv.close()
     assert re.search(r"Evicted LRU 127\.0\.0\.1:%d\b" % victim_port, out), "wrong LRU victim"
-    assert re.search(r"Connections evicted: 1\b", out), "expected exactly one eviction"
+    assert out.count("Evicted LRU") == 1, "repeated eviction warnings were not suppressed"
+    assert re.search(r"Connections evicted: 3\b", out), "expected all three evictions counted"
     assert "Active connections: 64/64" in out, "pool occupancy changed"
     assert re.search(r"Packets dropped: 0\b", out), "successful admission counted as a drop"
 

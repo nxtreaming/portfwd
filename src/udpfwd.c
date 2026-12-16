@@ -44,7 +44,6 @@
 #define GOLDEN_RATIO_32 0x9e3779b9
 
 #define HIGH_WATER_MARK_PERCENT 95
-#define MAX_EVICTION_ATTEMPTS 5
 #define TIME_GAP_WARNING_THRESHOLD_SEC 120
 #define ERR_LOG_INTERVAL_SEC 10
 
@@ -583,6 +582,7 @@ static inline bool is_power_of_two(unsigned v) {
     return v && ((v & (v - 1)) == 0);
 }
 
+#ifndef __linux__
 static inline void proxy_conn_hold(struct proxy_conn *conn) {
     if (!conn) {
         P_LOG_WARN("proxy_conn_hold: NULL connection pointer");
@@ -594,6 +594,7 @@ static inline void proxy_conn_hold(struct proxy_conn *conn) {
     }
     conn->ref_count++;
 }
+#endif
 
 static struct proxy_conn *init_proxy_conn(struct proxy_conn *conn) {
     if (!conn) {
@@ -759,42 +760,15 @@ static struct proxy_conn *proxy_conn_get_or_create(const union sockaddr_inx *cli
         return NULL;
     }
 
-    bool reserved_slot = false;
-    int eviction_attempts = 0;
-
-    for (;;) {
-        unsigned current_conn_count = conn_tbl_len;
-        if (current_conn_count >= (unsigned)g_conn_pool.capacity) {
-            if (eviction_attempts >= MAX_EVICTION_ATTEMPTS) {
-                format_client_addr(cli_addr, s_addr, sizeof(s_addr));
-                P_LOG_WARN("Conn table full after %d eviction attempts, dropping %s:%d",
-                           eviction_attempts, s_addr, ntohs(*port_of_sockaddr(cli_addr)));
-                goto err;
-            }
-            eviction_attempts++;
-
-            if (!proxy_conn_evict_one(epfd)) {
-                format_client_addr(cli_addr, s_addr, sizeof(s_addr));
-                P_LOG_WARN("Conn table full with no evictable session, dropping %s:%d",
-                           s_addr, ntohs(*port_of_sockaddr(cli_addr)));
-                goto err;
-            }
-            continue;
+    /* The event loop owns the table; one successful eviction frees one slot. */
+    if (conn_tbl_len >= (unsigned)g_conn_pool.capacity && !proxy_conn_evict_one(epfd)) {
+        static time_t last_full_warn;
+        if (log_ratelimit_ok(&last_full_warn)) {
+            format_client_addr(cli_addr, s_addr, sizeof(s_addr));
+            P_LOG_WARN("Conn table full with no evictable session, dropping %s:%d",
+                       s_addr, ntohs(*port_of_sockaddr(cli_addr)));
         }
-        if (conn_tbl_len == current_conn_count) {
-            conn_tbl_len = current_conn_count + 1;
-            reserved_slot = true;
-            break;
-        }
-    }
-
-    static bool warned_high_water = false;
-    if (!warned_high_water && g_conn_pool.capacity > 0 &&
-        conn_tbl_len >= (unsigned)((g_conn_pool.capacity * HIGH_WATER_MARK_PERCENT) / 100)) {
-        P_LOG_WARN("UDP conn table high-water: %u/%u (~%d%%). Consider raising -C or reducing -t.",
-                   conn_tbl_len, (unsigned)g_conn_pool.capacity,
-                   (int)((conn_tbl_len * 100) / (unsigned)g_conn_pool.capacity));
-        warned_high_water = true;
+        return NULL;
     }
 
     /* Create server socket with proper error handling */
@@ -802,7 +776,7 @@ static struct proxy_conn *proxy_conn_get_or_create(const union sockaddr_inx *cli
     if (svr_sock < 0) {
         if (log_ratelimit_ok(&last_create_warn))
             P_LOG_ERR("socket(svr_sock): %s", strerror(errno));
-        goto err;
+        return NULL;
     }
 
     /* Always set socket buffer sizes for connection socket (same as listen socket) */
@@ -840,6 +814,16 @@ static struct proxy_conn *proxy_conn_get_or_create(const union sockaddr_inx *cli
     /* Add to hash table and LRU */
     list_add_tail(&conn->list, chain);
     list_add_tail(&conn->lru, &g_lru_list);
+    conn_tbl_len++;
+
+    static bool warned_high_water = false;
+    if (!warned_high_water && g_conn_pool.capacity > 0 &&
+        conn_tbl_len >= (unsigned)((g_conn_pool.capacity * HIGH_WATER_MARK_PERCENT) / 100)) {
+        P_LOG_WARN("UDP conn table high-water: %u/%u (~%d%%). Consider raising -C or reducing -t.",
+                   conn_tbl_len, (unsigned)g_conn_pool.capacity,
+                   (int)((conn_tbl_len * 100) / (unsigned)g_conn_pool.capacity));
+        warned_high_water = true;
+    }
 
     format_client_addr(cli_addr, s_addr, sizeof(s_addr));
     P_LOG_INFO("New UDP session [%s]:%d, total %u", s_addr,
@@ -856,9 +840,6 @@ err_unlock:
     }
     if (svr_sock >= 0)
         safe_close(svr_sock);
-err:
-    if (reserved_slot)
-        conn_tbl_len--;
     return NULL;
 }
 
@@ -963,18 +944,25 @@ static void proxy_conn_walk_continue(int epfd) {
 }
 
 static bool proxy_conn_evict_one(int epfd) {
+    static time_t last_evict_warn;
     struct proxy_conn *conn;
     list_for_each_entry(conn, &g_lru_list, lru) {
         /* Only drop the table's reference when it is the last one. */
         if (conn->ref_count != 1)
             continue;
 
-        union sockaddr_inx addr = conn->cli_addr;
+        bool log_eviction = log_ratelimit_ok(&last_evict_warn);
         char s_addr[INET6_ADDRSTRLEN];
+        unsigned port = 0;
+        if (log_eviction) {
+            format_client_addr(&conn->cli_addr, s_addr, sizeof(s_addr));
+            port = ntohs(*port_of_sockaddr(&conn->cli_addr));
+        }
         proxy_conn_put(conn, epfd);
-        format_client_addr(&addr, s_addr, sizeof(s_addr));
-        P_LOG_WARN("Evicted LRU %s:%d [%u]", s_addr, ntohs(*port_of_sockaddr(&addr)), conn_tbl_len);
         g_stats.connections_evicted++;
+        if (log_eviction)
+            P_LOG_WARN("Evicted LRU %s:%u [%u] (further evictions suppressed for %ds)",
+                       s_addr, port, conn_tbl_len, ERR_LOG_INTERVAL_SEC);
         return true;
     }
     return false;
@@ -1569,7 +1557,6 @@ int main(int argc, char *argv[]) {
                  * (e.g. port unreachable); clear it and keep the session. */
                 if ((evp->events & EPOLLHUP) ||
                     ((evp->events & EPOLLERR) && !consume_server_sock_error(conn))) {
-                    proxy_conn_hold(conn);
                     proxy_conn_put(conn, epfd);
                     continue;
                 }
