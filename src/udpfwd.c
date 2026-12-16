@@ -93,6 +93,17 @@ static int g_sockbuf_cap_runtime = UDP_PROXY_SOCKBUF_CAP;
 static int g_conn_pool_capacity = UDP_PROXY_MAX_CONNS;
 #ifdef __linux__
 static int g_batch_sz_runtime = UDP_PROXY_BATCH_SZ;
+/* The event loop is single-threaded, so both directions reuse these buffers. */
+static struct {
+    struct mmsghdr client_rx[UDP_PROXY_BATCH_SZ];
+    struct mmsghdr server_rx[UDP_PROXY_BATCH_SZ];
+    struct mmsghdr upstream_tx[UDP_PROXY_BATCH_SZ];
+    struct mmsghdr downstream_tx[UDP_PROXY_BATCH_SZ];
+    struct iovec rx_iov[UDP_PROXY_BATCH_SZ];
+    struct iovec tx_iov[UDP_PROXY_BATCH_SZ];
+    union sockaddr_inx client_addrs[UDP_PROXY_BATCH_SZ];
+    char payloads[UDP_PROXY_BATCH_SZ][UDP_PROXY_DGRAM_CAP];
+} g_batch;
 #endif
 static LIST_HEAD(g_lru_list);
 static struct epoll_event *g_pending_evs;
@@ -119,13 +130,6 @@ static struct fwd_config g_cfg;
 
 static void proxy_conn_walk_continue(int epfd);
 static bool proxy_conn_evict_one(int epfd);
-static void handle_server_data(struct proxy_conn *conn, int lsn_sock, int epfd);
-#ifdef __linux__
-static void handle_client_data(int listen_sock, int epfd, struct mmsghdr *c_msgs,
-                               char (*c_bufs)[UDP_PROXY_DGRAM_CAP]);
-#else
-static void handle_client_data(int listen_sock, int epfd);
-#endif
 static void proxy_conn_put(struct proxy_conn *conn, int epfd);
 static inline void format_client_addr(const union sockaddr_inx *addr, char *buf, size_t bufsize);
 
@@ -532,10 +536,6 @@ static bool consume_server_sock_error(struct proxy_conn *conn) {
     g_stats.soft_errors++;
     warn_conn_error(conn, "server socket error", err);
     return true;
-}
-
-static inline size_t align_up(size_t n, size_t align) {
-    return (n + (align - 1)) & ~(align - 1);
 }
 
 static inline void log_if_unexpected_errno(const char *what) {
@@ -979,73 +979,88 @@ static bool proxy_conn_evict_one(int epfd) {
 }
 
 #ifdef __linux__
-static void handle_client_data(int lsn_sock, int epfd, struct mmsghdr *c_msgs,
-                               char (*c_bufs)[UDP_PROXY_DGRAM_CAP]) {
-#else
-static void handle_client_data(int lsn_sock, int epfd) {
-#endif
-    struct proxy_conn *conn;
+static void send_to_server(struct proxy_conn *conn, int first, int count) {
+    int next = 0;
+    conn->client_packets += count;
 
-#ifdef __linux__
-    if (c_msgs && c_bufs) {
-        int iterations = 0;
-        const int max_iterations = CLIENT_MAX_ITERATIONS;
-        const int ncap = g_batch_sz_runtime > 0 ? g_batch_sz_runtime : UDP_PROXY_BATCH_SZ;
-
-        for (; iterations < max_iterations; iterations++) {
-            for (int i = 0; i < ncap; i++) {
-                c_msgs[i].msg_hdr.msg_namelen = sizeof(struct sockaddr_storage);
-            }
-
-            int n = recvmmsg(lsn_sock, c_msgs, ncap, 0, NULL);
-            if (n <= 0) {
-                if (n < 0)
-                    log_if_unexpected_errno("recvmmsg()");
-                break;
-            }
-
-            g_now_ts = monotonic_seconds();
-
-            for (int i = 0; i < n; i++) {
-                union sockaddr_inx *sa = (union sockaddr_inx *)c_msgs[i].msg_hdr.msg_name;
-                size_t packet_len = c_msgs[i].msg_len;
-
-                if (unlikely(c_msgs[i].msg_hdr.msg_flags & MSG_TRUNC)) {
-                    note_truncated("client", sa);
-                    continue;
-                }
-
-                if (unlikely(!validate_packet(c_bufs[i], packet_len, sa))) {
-                    continue;
-                }
-
-                conn = proxy_conn_get_or_create(sa, epfd);
-                if (!conn)
-                    continue;
-
-                proxy_conn_hold(conn);  /* Hold reference for this operation */
-                conn->client_packets++;
-
-                /* Direct send, no backlog buffering */
-                ssize_t wr = udp_send_retry(conn->svr_sock, c_bufs[i], packet_len);
-                if (wr < 0) {
-                    note_send_failure(conn, "send(server)", errno);
-                } else {
-                    g_stats.bytes_processed += (size_t)wr;
-                }
-                proxy_conn_put(conn, epfd);
-            }
-
-            g_stats.packets_processed += n;
-
-            if (n < ncap)
-                break;
+    if (count > 1) {
+        for (int i = 0; i < count; i++) {
+            g_batch.tx_iov[i].iov_base = g_batch.payloads[first + i];
+            g_batch.tx_iov[i].iov_len = g_batch.client_rx[first + i].msg_len;
         }
 
-        return;
+        int sent;
+        for (int retries = 0;; retries++) {
+            sent = sendmmsg(conn->svr_sock, g_batch.upstream_tx, count, 0);
+            if (sent >= 0 || errno != EINTR || retries == 2)
+                break;
+        }
+        if (sent > 0) {
+            for (; next < sent; next++)
+                g_stats.bytes_processed += g_batch.upstream_tx[next].msg_len;
+        }
     }
-#endif
 
+    /* Try the unsent packets individually so an error cannot drop the whole run. */
+    for (; next < count; next++) {
+        int i = first + next;
+        ssize_t wr = udp_send_retry(conn->svr_sock, g_batch.payloads[i],
+                                    g_batch.client_rx[i].msg_len);
+        if (wr < 0)
+            note_send_failure(conn, "send(server)", errno);
+        else
+            g_stats.bytes_processed += (size_t)wr;
+    }
+}
+
+static void handle_client_data(int lsn_sock, int epfd) {
+    struct mmsghdr *msgs = g_batch.client_rx;
+    const int ncap = g_batch_sz_runtime;
+
+    for (int iterations = 0; iterations < CLIENT_MAX_ITERATIONS; iterations++) {
+        for (int i = 0; i < ncap; i++) {
+            msgs[i].msg_hdr.msg_namelen = sizeof(g_batch.client_addrs[i]);
+            g_batch.rx_iov[i].iov_len = UDP_PROXY_DGRAM_CAP;
+        }
+
+        int n = recvmmsg(lsn_sock, msgs, ncap, 0, NULL);
+        if (n <= 0) {
+            if (n < 0)
+                log_if_unexpected_errno("recvmmsg()");
+            break;
+        }
+
+        g_now_ts = monotonic_seconds();
+        for (int i = 0; i < n;) {
+            int first = i++;
+            union sockaddr_inx *addr = &g_batch.client_addrs[first];
+
+            if (unlikely(msgs[first].msg_hdr.msg_flags & MSG_TRUNC)) {
+                note_truncated("client", addr);
+                continue;
+            }
+            if (unlikely(!validate_packet(g_batch.payloads[first], msgs[first].msg_len, addr)))
+                continue;
+
+            struct proxy_conn *conn = proxy_conn_get_or_create(addr, epfd);
+            if (!conn)
+                continue;
+
+            /* Finish this run before looking up another client, which may evict it. */
+            while (i < n && !(msgs[i].msg_hdr.msg_flags & MSG_TRUNC) && msgs[i].msg_len > 0 &&
+                   is_sockaddr_inx_equal(addr, &g_batch.client_addrs[i])) {
+                i++;
+            }
+            send_to_server(conn, first, i - first);
+        }
+
+        g_stats.packets_processed += n;
+        if (n < ncap)
+            break;
+    }
+}
+#else
+static void handle_client_data(int lsn_sock, int epfd) {
     char buffer[UDP_PROXY_DGRAM_CAP];
     union sockaddr_inx cli_addr;
     socklen_t cli_alen = sizeof(cli_addr);
@@ -1062,7 +1077,7 @@ static void handle_client_data(int lsn_sock, int epfd) {
     if (!validate_packet(buffer, (size_t)r, &cli_addr))
         return;
 
-    conn = proxy_conn_get_or_create(&cli_addr, epfd);
+    struct proxy_conn *conn = proxy_conn_get_or_create(&cli_addr, epfd);
     if (!conn)
         return;
 
@@ -1078,40 +1093,19 @@ static void handle_client_data(int lsn_sock, int epfd) {
     }
     proxy_conn_put(conn, epfd);
 }
+#endif
 
 static void handle_server_data(struct proxy_conn *conn, int lsn_sock, int epfd) {
 #ifdef __linux__
-    static __thread struct mmsghdr tls_msgs[UDP_PROXY_BATCH_SZ];
-    static __thread struct iovec tls_iovs[UDP_PROXY_BATCH_SZ];
-    static __thread char tls_bufs[UDP_PROXY_BATCH_SZ][UDP_PROXY_DGRAM_CAP];
-    static __thread bool tls_inited;
-    struct mmsghdr *msgs = tls_msgs;
-    struct iovec *iovs = tls_iovs;
-    char (*bufs)[UDP_PROXY_DGRAM_CAP] = tls_bufs;
+    struct mmsghdr *msgs = g_batch.server_rx;
     char s_addr[INET6_ADDRSTRLEN];
-
-    if (!tls_inited) {
-        for (int i = 0; i < UDP_PROXY_BATCH_SZ; i++) {
-            iovs[i].iov_base = bufs[i];
-            iovs[i].iov_len = UDP_PROXY_DGRAM_CAP;
-            msgs[i].msg_hdr.msg_iov = &iovs[i];
-            msgs[i].msg_hdr.msg_iovlen = 1;
-            msgs[i].msg_hdr.msg_name = NULL;
-            msgs[i].msg_hdr.msg_namelen = 0;
-            msgs[i].msg_hdr.msg_control = NULL;
-            msgs[i].msg_hdr.msg_controllen = 0;
-            msgs[i].msg_hdr.msg_flags = 0;
-        }
-        tls_inited = true;
-    }
-
     const int max_iterations = SERVER_MAX_ITERATIONS;
-    const int ncap = g_batch_sz_runtime > 0 ? g_batch_sz_runtime : UDP_PROXY_BATCH_SZ;
+    const int ncap = g_batch_sz_runtime;
 
     for (int iterations = 0; iterations < max_iterations; iterations++) {
         for (int i = 0; i < ncap; i++) {
-            iovs[i].iov_len = UDP_PROXY_DGRAM_CAP;
-            msgs[i].msg_hdr.msg_iov = &iovs[i];
+            g_batch.rx_iov[i].iov_len = UDP_PROXY_DGRAM_CAP;
+            msgs[i].msg_hdr.msg_iov = &g_batch.rx_iov[i];
             msgs[i].msg_hdr.msg_iovlen = 1;
             msgs[i].msg_hdr.msg_name = NULL;
             msgs[i].msg_hdr.msg_namelen = 0;
@@ -1146,17 +1140,20 @@ static void handle_server_data(struct proxy_conn *conn, int lsn_sock, int epfd) 
                 note_truncated("server", &conn->cli_addr);
                 continue;
             }
-            iovs[i].iov_len = msgs[i].msg_len;
-            if (m != i)
-                msgs[m] = msgs[i];
-            msgs[m].msg_hdr.msg_name = &conn->cli_addr;
-            msgs[m].msg_hdr.msg_namelen = (socklen_t)sizeof_sockaddr(&conn->cli_addr);
+            struct mmsghdr *out = &g_batch.downstream_tx[m];
+            g_batch.tx_iov[m].iov_base = g_batch.payloads[i];
+            g_batch.tx_iov[m].iov_len = msgs[i].msg_len;
+            out->msg_hdr.msg_name = &conn->cli_addr;
+            out->msg_hdr.msg_namelen = (socklen_t)sizeof_sockaddr(&conn->cli_addr);
+            out->msg_len = 0;
+            out->msg_hdr.msg_iov = &g_batch.tx_iov[m];
+            out->msg_hdr.msg_iovlen = 1;
             m++;
         }
         g_stats.packets_processed += n;
 
         int remaining = m;
-        struct mmsghdr *msgp = msgs;
+        struct mmsghdr *msgp = g_batch.downstream_tx;
         int total_sent = 0;
         while (remaining > 0) {
             int sent = sendmmsg(lsn_sock, msgp, remaining, 0);
@@ -1220,79 +1217,24 @@ static void handle_server_data(struct proxy_conn *conn, int lsn_sock, int epfd) 
 }
 
 #ifdef __linux__
-static void init_batching_resources(struct mmsghdr **c_msgs, struct iovec **c_iov,
-                                    struct sockaddr_storage **c_addrs,
-                                    char (**c_bufs)[UDP_PROXY_DGRAM_CAP]) {
-    int ncap = g_batch_sz_runtime > 0 ? g_batch_sz_runtime : UDP_PROXY_BATCH_SZ;
-    
-    /* Validate batch size */
-    if (ncap <= 0 || ncap > UDP_PROXY_BATCH_SZ) {
-        P_LOG_WARN("init_batching_resources: invalid batch size %d, using default %d", 
-                   ncap, UDP_PROXY_BATCH_SZ);
-        ncap = UDP_PROXY_BATCH_SZ;
-    }
+static void init_batching_resources(void) {
+    for (int i = 0; i < UDP_PROXY_BATCH_SZ; i++) {
+        g_batch.rx_iov[i].iov_base = g_batch.payloads[i];
+        g_batch.rx_iov[i].iov_len = UDP_PROXY_DGRAM_CAP;
+        g_batch.tx_iov[i].iov_base = g_batch.payloads[i];
 
-    size_t size_c_msgs = (size_t)ncap * sizeof(**c_msgs);
-    size_t size_c_iov  = (size_t)ncap * sizeof(**c_iov);
-    size_t size_c_addrs= (size_t)ncap * sizeof(**c_addrs);
-    size_t size_c_bufs = (size_t)ncap * sizeof(**c_bufs);
-    size_t total = size_c_msgs + size_c_iov + size_c_addrs + size_c_bufs;
-    
-    /* Check for potential overflow */
-    if (total < size_c_msgs || total < size_c_iov || total < size_c_addrs || total < size_c_bufs) {
-        P_LOG_ERR("init_batching_resources: size calculation overflow");
-        goto fail;
-    }
+        g_batch.client_rx[i].msg_hdr.msg_iov = &g_batch.rx_iov[i];
+        g_batch.client_rx[i].msg_hdr.msg_iovlen = 1;
+        g_batch.client_rx[i].msg_hdr.msg_name = &g_batch.client_addrs[i];
+        g_batch.client_rx[i].msg_hdr.msg_namelen = sizeof(g_batch.client_addrs[i]);
+        g_batch.client_rx[i].msg_hdr.msg_control = NULL;
+        g_batch.server_rx[i].msg_hdr.msg_iov = &g_batch.rx_iov[i];
+        g_batch.server_rx[i].msg_hdr.msg_iovlen = 1;
 
-    void *block = aligned_alloc(64, align_up(total, 64));
-    if (!block) {
-        P_LOG_WARN("Failed to allocate UDP batching buffers (%zu bytes); proceeding without batching.", total);
-        goto fail;
-    }
-
-    char *p = (char *)block;
-    *c_msgs = (struct mmsghdr *)p;
-    p += size_c_msgs;
-    *c_iov  = (struct iovec *)p;
-    p += size_c_iov;
-    *c_addrs= (struct sockaddr_storage *)p;
-    p += size_c_addrs;
-    *c_bufs = (char (*)[UDP_PROXY_DGRAM_CAP])p;
-
-    for (int i = 0; i < ncap; i++) {
-        (*c_iov)[i].iov_base = (*c_bufs)[i];
-        (*c_iov)[i].iov_len = UDP_PROXY_DGRAM_CAP;
-        (*c_msgs)[i].msg_hdr.msg_iov = &(*c_iov)[i];
-        (*c_msgs)[i].msg_hdr.msg_iovlen = 1;
-        (*c_msgs)[i].msg_hdr.msg_name = &(*c_addrs)[i];
-        (*c_msgs)[i].msg_hdr.msg_namelen = sizeof((*c_addrs)[i]);
-        /* Initialize control fields to prevent uninitialized memory */
-        (*c_msgs)[i].msg_hdr.msg_control = NULL;
-        (*c_msgs)[i].msg_hdr.msg_controllen = 0;
-        (*c_msgs)[i].msg_hdr.msg_flags = 0;
-    }
-    
-    P_LOG_DEBUG("UDP batching resources initialized: batch_size=%d, total_allocated=%zu bytes", 
-                ncap, total);
-    return;
-    
-fail:
-    *c_msgs = NULL;
-    *c_iov = NULL;
-    *c_addrs = NULL;
-    *c_bufs = NULL;
-}
-
-static void destroy_batching_resources(struct mmsghdr *c_msgs, struct iovec *c_iov,
-                                       struct sockaddr_storage *c_addrs,
-                                       char (*c_bufs)[UDP_PROXY_DGRAM_CAP]) {
-    (void)c_iov; (void)c_addrs; (void)c_bufs;
-    
-    if (c_msgs) {
-        P_LOG_DEBUG("Destroying UDP batching resources");
-        free(c_msgs);
-    } else {
-        P_LOG_DEBUG("UDP batching resources already NULL, nothing to destroy");
+        g_batch.upstream_tx[i].msg_hdr.msg_iov = &g_batch.tx_iov[i];
+        g_batch.upstream_tx[i].msg_hdr.msg_iovlen = 1;
+        g_batch.downstream_tx[i].msg_hdr.msg_iov = &g_batch.tx_iov[i];
+        g_batch.downstream_tx[i].msg_hdr.msg_iovlen = 1;
     }
 }
 #endif
@@ -1327,13 +1269,6 @@ int main(int argc, char *argv[]) {
     struct epoll_event ev, events[MAX_EVENTS];
     uintptr_t magic_listener = EV_MAGIC_LISTENER;
     bool resources_initialized = false;
-
-#ifdef __linux__
-    struct mmsghdr *c_msgs = NULL;
-    struct iovec *c_iov = NULL;
-    struct sockaddr_storage *c_addrs = NULL;
-    char (*c_bufs)[UDP_PROXY_DGRAM_CAP] = {0};
-#endif
 
     /* Initialize statistics */
     g_stats.start_time = monotonic_seconds();
@@ -1539,7 +1474,7 @@ int main(int argc, char *argv[]) {
     last_check = monotonic_seconds();
 
 #ifdef __linux__
-    init_batching_resources(&c_msgs, &c_iov, &c_addrs, &c_bufs);
+    init_batching_resources();
 #endif
     ev.data.ptr = &magic_listener;
     ev.events = EPOLLIN | EPOLLERR | EPOLLHUP;
@@ -1606,7 +1541,7 @@ int main(int argc, char *argv[]) {
                     goto cleanup;
                 }
 #ifdef __linux__
-                handle_client_data(listen_sock, epfd, c_msgs, c_bufs);
+                handle_client_data(listen_sock, epfd);
 #else
                 handle_client_data(listen_sock, epfd);
 #endif
@@ -1676,15 +1611,6 @@ cleanup:
         conn_pool_destroy(&g_conn_pool);
     }
     
-#ifdef __linux__
-    /* Clean up batching resources */
-    destroy_batching_resources(c_msgs, c_iov, c_addrs, c_bufs);
-    c_msgs = NULL;
-    c_iov = NULL;
-    c_addrs = NULL;
-    c_bufs = NULL;
-#endif
-
     /* Clean up logging */
     if (g_state.log_file) {
         P_LOG_DEBUG("Closing log file");
