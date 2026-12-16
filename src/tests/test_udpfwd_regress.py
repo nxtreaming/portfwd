@@ -61,9 +61,9 @@ class Fwd:
         return out
 
 
-def client():
+def client(ip="127.0.0.1"):
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    s.bind(("127.0.0.1", 0))
+    s.bind((ip, 0))
     return s
 
 
@@ -81,7 +81,7 @@ def recv_lengths(sock, timeout):
 
 def test_fd_leak_on_connect_failure():
     # connect() to the limited broadcast address without SO_BROADCAST fails with EACCES.
-    fwd = Fwd("255.255.255.255:9")
+    fwd = Fwd("255.255.255.255:9", ["-i", "1"])
     try:
         before = fwd.fd_count()
         c = client()
@@ -95,6 +95,7 @@ def test_fd_leak_on_connect_failure():
         out = fwd.stop()
     assert after - before <= 2, "fd count grew from %d to %d" % (before, after)
     assert "Active connections: 0/" in out, "failed connect consumed a session slot"
+    assert "Sessions refused by per-IP limit: 0" in out, "failed connect consumed IP quota"
 
 
 def test_icmp_error_keeps_session():
@@ -181,6 +182,15 @@ def test_oversized_datagrams_not_truncated():
     assert down_lens == [50], "downstream got %s (expected [50], no truncated copy)" % down_lens
 
 
+def test_hash_bucket_sizing():
+    for opts, expected in [([], 128), (["-C", "4096"], 128),
+                           (["-H", "257", "-C", "300"], 257),
+                           (["-C", "300", "-H", "64"], 64)]:
+        fwd = Fwd("127.0.0.1:9", opts)
+        out = fwd.stop()
+        assert "Hash table size: %d buckets" % expected in out, "wrong bucket count for %s" % opts
+
+
 def test_per_ip_limit():
     srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     srv.bind(("127.0.0.1", 0))
@@ -205,8 +215,8 @@ def test_per_ip_limit():
 def test_full_pool_evicts_lru():
     srv = client()
     srv.settimeout(2)
-    fwd = Fwd("127.0.0.1:%d" % srv.getsockname()[1], ["-C", "64"])
-    clients = [client() for _ in range(65)]
+    fwd = Fwd("127.0.0.1:%d" % srv.getsockname()[1], ["-C", "64", "-i", "1", "-H", "65"])
+    clients = [client("127.0.0.%d" % i) for i in range(1, 66)]
     try:
         # Refresh client 0 so client 1 must be evicted to admit client 64.
         # Re-admit evicted clients 1 and 2; client 0 should still be active.
@@ -220,7 +230,7 @@ def test_full_pool_evicts_lru():
             c.close()
         out = fwd.stop()
         srv.close()
-    assert re.search(r"Evicted LRU 127\.0\.0\.1:%d\b" % victim_port, out), "wrong LRU victim"
+    assert re.search(r"Evicted LRU 127\.0\.0\.2:%d\b" % victim_port, out), "wrong LRU victim"
     assert out.count("Evicted LRU") == 1, "repeated eviction warnings were not suppressed"
     assert re.search(r"Connections evicted: 3\b", out), "expected all three evictions counted"
     assert "Active connections: 64/64" in out, "pool occupancy changed"
@@ -261,6 +271,7 @@ TESTS = [
     test_icmp_error_keeps_session,
     test_server_traffic_keeps_lru_order,
     test_oversized_datagrams_not_truncated,
+    test_hash_bucket_sizing,
     test_per_ip_limit,
     test_full_pool_evicts_lru,
     test_batched_client_bursts_keep_session_and_order,

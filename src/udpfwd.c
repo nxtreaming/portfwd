@@ -37,7 +37,8 @@
 
 #define KEEPALIVE_LOG_INTERVAL_SEC 60
 #define DEFAULT_CONN_TIMEOUT_SEC 300
-#define DEFAULT_HASH_TABLE_SIZE 128
+#define DEFAULT_HASH_TABLE_SIZE 128u
+#define MAX_HASH_TABLE_SIZE (1u << 20)
 
 #define FNV_PRIME_32 0x01000193
 #define FNV_OFFSET_32 0x811c9dc5
@@ -85,6 +86,12 @@
 #endif
 
 static struct list_head *conn_tbl_hbase;
+struct ip_counter {
+    union sockaddr_inx addr;
+    unsigned count;
+    struct ip_counter *next;
+};
+static struct ip_counter **ip_buckets;
 static unsigned g_conn_tbl_hash_size;
 static unsigned conn_tbl_len;
 static struct conn_pool g_conn_pool;
@@ -702,14 +709,28 @@ static inline bool is_same_ip(const union sockaddr_inx *a, const union sockaddr_
     return memcmp(&a->sin6.sin6_addr, &b->sin6.sin6_addr, sizeof(struct in6_addr)) == 0;
 }
 
-static unsigned count_sessions_from_ip(const union sockaddr_inx *addr) {
-    struct proxy_conn *conn;
-    unsigned n = 0;
-    list_for_each_entry(conn, &g_lru_list, lru) {
-        if (is_same_ip(addr, &conn->cli_addr))
-            n++;
+/* Match is_same_ip: ignore the source port and IPv6 scope ID. */
+static struct ip_counter **ip_counter_slot(const union sockaddr_inx *addr) {
+    const uint8_t *bytes = addr_of_sockaddr(addr);
+    size_t len = addr->sa.sa_family == AF_INET ? sizeof(struct in_addr) : sizeof(struct in6_addr);
+    uint32_t hash = FNV_OFFSET_32;
+    for (size_t i = 0; i < len; i++)
+        hash = (hash ^ bytes[i]) * FNV_PRIME_32;
+
+    struct ip_counter **slot = &ip_buckets[hash % g_conn_tbl_hash_size];
+    while (*slot && !is_same_ip(addr, &(*slot)->addr))
+        slot = &(*slot)->next;
+    return slot;
+}
+
+static void release_ip_slot(const union sockaddr_inx *addr) {
+    struct ip_counter **slot = ip_counter_slot(addr);
+    struct ip_counter *entry = *slot;
+    assert(entry && entry->count > 0);
+    if (--entry->count == 0) {
+        *slot = entry->next;
+        free(entry);
     }
-    return n;
 }
 
 static struct proxy_conn *proxy_conn_get_or_create(const union sockaddr_inx *cli_addr, int epfd) {
@@ -749,15 +770,28 @@ static struct proxy_conn *proxy_conn_get_or_create(const union sockaddr_inx *cli
 
     static time_t last_create_warn;
 
-    if (g_cfg.max_per_ip_connections > 0 &&
-        count_sessions_from_ip(cli_addr) >= (unsigned)g_cfg.max_per_ip_connections) {
-        g_stats.per_ip_rejected++;
-        if (log_ratelimit_ok(&last_create_warn)) {
-            format_client_addr(cli_addr, s_addr, sizeof(s_addr));
-            P_LOG_WARN("Per-IP session limit (%d) reached for %s, dropping new session from port %d",
-                       g_cfg.max_per_ip_connections, s_addr, ntohs(*port_of_sockaddr(cli_addr)));
+    if (ip_buckets) {
+        struct ip_counter **slot = ip_counter_slot(cli_addr);
+        if (*slot && (*slot)->count >= (unsigned)g_cfg.max_per_ip_connections) {
+            g_stats.per_ip_rejected++;
+            if (log_ratelimit_ok(&last_create_warn)) {
+                format_client_addr(cli_addr, s_addr, sizeof(s_addr));
+                P_LOG_WARN("Per-IP session limit (%d) reached for %s, dropping new session from port %d",
+                           g_cfg.max_per_ip_connections, s_addr, ntohs(*port_of_sockaddr(cli_addr)));
+            }
+            return NULL;
         }
-        return NULL;
+        if (!*slot) {
+            *slot = calloc(1, sizeof(**slot));
+            if (!*slot) {
+                if (log_ratelimit_ok(&last_create_warn))
+                    P_LOG_ERR("Failed to allocate per-IP session counter");
+                return NULL;
+            }
+            (*slot)->addr = *cli_addr;
+        }
+        /* Reserve before eviction, which may remove the last session for this IP. */
+        (*slot)->count++;
     }
 
     /* The event loop owns the table; one successful eviction frees one slot. */
@@ -768,7 +802,7 @@ static struct proxy_conn *proxy_conn_get_or_create(const union sockaddr_inx *cli
             P_LOG_WARN("Conn table full with no evictable session, dropping %s:%d",
                        s_addr, ntohs(*port_of_sockaddr(cli_addr)));
         }
-        return NULL;
+        goto err_unlock;
     }
 
     /* Create server socket with proper error handling */
@@ -776,7 +810,7 @@ static struct proxy_conn *proxy_conn_get_or_create(const union sockaddr_inx *cli
     if (svr_sock < 0) {
         if (log_ratelimit_ok(&last_create_warn))
             P_LOG_ERR("socket(svr_sock): %s", strerror(errno));
-        return NULL;
+        goto err_unlock;
     }
 
     /* Always set socket buffer sizes for connection socket (same as listen socket) */
@@ -834,6 +868,8 @@ static struct proxy_conn *proxy_conn_get_or_create(const union sockaddr_inx *cli
     return conn;
 
 err_unlock:
+    if (ip_buckets)
+        release_ip_slot(cli_addr);
     if (conn) {
         conn_pool_release(&g_conn_pool, conn);
         conn = NULL;
@@ -856,6 +892,8 @@ static void release_proxy_conn(struct proxy_conn *conn, int epfd) {
 
     list_del(&conn->list);
     conn_tbl_len--;
+    if (ip_buckets)
+        release_ip_slot(&conn->cli_addr);
 
     if (!list_empty(&conn->lru))
         list_del(&conn->lru);
@@ -1249,8 +1287,7 @@ static void show_help(const char *prog) {
     P_LOG_INFO("  -B <batch>       Linux recvmmsg/sendmmsg batch size (1..%d, "
                "default: %d)",
                UDP_PROXY_BATCH_SZ, UDP_PROXY_BATCH_SZ);
-    P_LOG_INFO("  -H <size>        hash table size (default: %d, recommend >= "
-               "max_conns)",
+    P_LOG_INFO("  -H <size>        buckets per session and optional per-IP table (default: %u)",
                DEFAULT_HASH_TABLE_SIZE);
     P_LOG_INFO("Common options: -d (daemon), -r (reuse_addr), -R (reuse_port), "
                "-6 (v6only), -p <pidfile>, -i <max_per_ip>");
@@ -1333,9 +1370,8 @@ int main(int argc, char *argv[]) {
         }
         case 'H': {
             unsigned long v;
-            if (parse_ulong_opt(optarg, "-H", &v, 64, 1UL << 20, g_cfg.conn_tbl_hash_size)) {
-                g_cfg.conn_tbl_hash_size = (v == 0) ? 4093 : (unsigned)v;
-            }
+            if (parse_ulong_opt(optarg, "-H", &v, 64, MAX_HASH_TABLE_SIZE, g_cfg.conn_tbl_hash_size))
+                g_cfg.conn_tbl_hash_size = (unsigned)v;
             break;
         }
         default:
@@ -1450,8 +1486,13 @@ int main(int argc, char *argv[]) {
     }
 
     g_conn_tbl_hash_size = g_cfg.conn_tbl_hash_size;
-    if (g_conn_tbl_hash_size < 64) g_conn_tbl_hash_size = 64;
-    if (g_conn_tbl_hash_size > (1u << 20)) g_conn_tbl_hash_size = (1u << 20);
+    if (g_cfg.max_per_ip_connections > 0) {
+        ip_buckets = calloc(g_conn_tbl_hash_size, sizeof(*ip_buckets));
+        if (!ip_buckets) {
+            P_LOG_ERR("Failed to allocate per-IP session table");
+            goto cleanup;
+        }
+    }
 
     bucket_index_fun = is_power_of_two(g_conn_tbl_hash_size) ? proxy_conn_hash_bitwise : proxy_conn_hash_mod;
 
@@ -1592,6 +1633,17 @@ cleanup:
     }
 
     /* Clean up hash table */
+    if (ip_buckets) {
+        for (unsigned bucket = 0; bucket < g_conn_tbl_hash_size; bucket++) {
+            struct ip_counter *entry = ip_buckets[bucket];
+            while (entry) {
+                struct ip_counter *next = entry->next;
+                free(entry);
+                entry = next;
+            }
+        }
+        free(ip_buckets);
+    }
     if (conn_tbl_hbase) {
         P_LOG_DEBUG("Cleaning up connection hash table");
         free(conn_tbl_hbase);
