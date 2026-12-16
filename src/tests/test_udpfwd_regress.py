@@ -147,6 +147,7 @@ def test_server_traffic_keeps_lru_order():
         a_port, b_port = a.getsockname()[1], b.getsockname()[1]
     finally:
         stop.set()
+        t.join(timeout=1)
         out = fwd.stop()
         srv.close()
     assert re.search(r"Recycling 127\.0\.0\.1:%d\b" % b_port, out), \
@@ -197,6 +198,59 @@ def test_per_ip_limit():
     sessions = out.count("New UDP session")
     assert sessions == 2, "expected 2 sessions with -i 2, got %d" % sessions
     assert len(got) == 2, "expected 2 forwarded packets, got %d" % len(got)
+    assert re.search(r"Packets dropped: 1\b", out), "refused packet not counted exactly once"
+
+
+def test_full_pool_evicts_lru():
+    srv = client()
+    srv.settimeout(2)
+    fwd = Fwd("127.0.0.1:%d" % srv.getsockname()[1], ["-C", "64"])
+    clients = [client() for _ in range(65)]
+    try:
+        # Refresh client 0 so client 1 must be evicted to admit client 64.
+        for i in [*range(64), 0, 64, 0]:
+            payload = str(i).encode()
+            clients[i].sendto(payload, fwd.addr())
+            assert srv.recvfrom(1024)[0] == payload, "wrong upstream payload"
+        victim_port = clients[1].getsockname()[1]
+    finally:
+        for c in clients:
+            c.close()
+        out = fwd.stop()
+        srv.close()
+    assert re.search(r"Evicted LRU 127\.0\.0\.1:%d\b" % victim_port, out), "wrong LRU victim"
+    assert re.search(r"Connections evicted: 1\b", out), "expected exactly one eviction"
+    assert "Active connections: 64/64" in out, "pool occupancy changed"
+    assert re.search(r"Packets dropped: 0\b", out), "successful admission counted as a drop"
+
+
+def test_batched_client_bursts_keep_session_and_order():
+    srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    srv.bind(("127.0.0.1", 0))
+    fwd = Fwd("127.0.0.1:%d" % srv.getsockname()[1])
+    clients = [client(), client()]
+    try:
+        burst_size = 40
+        for client_id, c in enumerate(clients):
+            for packet_id in range(burst_size):
+                c.sendto(("%d:%d" % (client_id, packet_id)).encode(), fwd.addr())
+
+        srv.settimeout(3)
+        received = {}
+        for _ in range(burst_size * len(clients)):
+            data, peer = srv.recvfrom(65535)
+            received.setdefault(peer, []).append(data)
+    finally:
+        for c in clients:
+            c.close()
+        fwd.stop()
+        srv.close()
+
+    expected = [[("%d:%d" % (client_id, packet_id)).encode()
+                 for packet_id in range(burst_size)] for client_id in range(len(clients))]
+    actual = list(received.values())
+    assert len(actual) == len(clients), "expected one upstream session per client"
+    assert sorted(actual) == sorted(expected), "batched packets were lost, reordered, or misrouted"
 
 
 TESTS = [
@@ -205,6 +259,8 @@ TESTS = [
     test_server_traffic_keeps_lru_order,
     test_oversized_datagrams_not_truncated,
     test_per_ip_limit,
+    test_full_pool_evicts_lru,
+    test_batched_client_bursts_keep_session_and_order,
 ]
 
 if __name__ == "__main__":

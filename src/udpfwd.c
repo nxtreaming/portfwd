@@ -117,7 +117,7 @@ static struct {
     uint64_t connections_created;
     uint64_t connections_evicted;
     uint64_t connections_expired;
-    uint64_t packets_dropped;  /* Packets dropped due to send failures */
+    uint64_t packets_dropped;  /* Session failures, truncation and send failures */
     uint64_t send_errors;      /* Additional send error tracking */
     uint64_t recv_errors;      /* Receive error tracking */
     uint64_t soft_errors;      /* ICMP-induced errors on server sockets (session kept) */
@@ -388,7 +388,7 @@ static void print_statistics(time_t start_time) {
     }
     
     if (g_stats.packets_dropped > 0) {
-        P_LOG_WARN("Packets dropped (%" PRIu64 ") due to send failures. Check network connectivity and buffer sizes.",
+        P_LOG_WARN("Packets dropped (%" PRIu64 "). Check session limits, datagram sizes and send errors.",
                    g_stats.packets_dropped);
     }
     
@@ -775,7 +775,7 @@ static struct proxy_conn *proxy_conn_get_or_create(const union sockaddr_inx *cli
 
             if (!proxy_conn_evict_one(epfd)) {
                 format_client_addr(cli_addr, s_addr, sizeof(s_addr));
-                P_LOG_WARN("Conn table full but LRU empty, dropping %s:%d",
+                P_LOG_WARN("Conn table full with no evictable session, dropping %s:%d",
                            s_addr, ntohs(*port_of_sockaddr(cli_addr)));
                 goto err;
             }
@@ -963,19 +963,21 @@ static void proxy_conn_walk_continue(int epfd) {
 }
 
 static bool proxy_conn_evict_one(int epfd) {
-    if (list_empty(&g_lru_list))
-        return false;
+    struct proxy_conn *conn;
+    list_for_each_entry(conn, &g_lru_list, lru) {
+        /* Only drop the table's reference when it is the last one. */
+        if (conn->ref_count != 1)
+            continue;
 
-    struct proxy_conn *oldest = list_first_entry(&g_lru_list, struct proxy_conn, lru);
-    union sockaddr_inx addr = oldest->cli_addr;
-    char s_addr[INET6_ADDRSTRLEN];
-
-    proxy_conn_hold(oldest);
-    proxy_conn_put(oldest, epfd);
-    format_client_addr(&addr, s_addr, sizeof(s_addr));
-    P_LOG_WARN("Evicted LRU %s:%d [%u]", s_addr, ntohs(*port_of_sockaddr(&addr)), conn_tbl_len);
-    g_stats.connections_evicted++;
-    return true;
+        union sockaddr_inx addr = conn->cli_addr;
+        char s_addr[INET6_ADDRSTRLEN];
+        proxy_conn_put(conn, epfd);
+        format_client_addr(&addr, s_addr, sizeof(s_addr));
+        P_LOG_WARN("Evicted LRU %s:%d [%u]", s_addr, ntohs(*port_of_sockaddr(&addr)), conn_tbl_len);
+        g_stats.connections_evicted++;
+        return true;
+    }
+    return false;
 }
 
 #ifdef __linux__
@@ -1043,8 +1045,10 @@ static void handle_client_data(int lsn_sock, int epfd) {
                 continue;
 
             struct proxy_conn *conn = proxy_conn_get_or_create(addr, epfd);
-            if (!conn)
+            if (!conn) {
+                g_stats.packets_dropped++;
                 continue;
+            }
 
             /* Finish this run before looking up another client, which may evict it. */
             while (i < n && !(msgs[i].msg_hdr.msg_flags & MSG_TRUNC) && msgs[i].msg_len > 0 &&
@@ -1078,8 +1082,10 @@ static void handle_client_data(int lsn_sock, int epfd) {
         return;
 
     struct proxy_conn *conn = proxy_conn_get_or_create(&cli_addr, epfd);
-    if (!conn)
+    if (!conn) {
+        g_stats.packets_dropped++;
         return;
+    }
 
     proxy_conn_hold(conn);  /* Hold reference for this operation */
     conn->client_packets++;
