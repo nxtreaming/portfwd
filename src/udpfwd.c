@@ -47,6 +47,7 @@
 #define HIGH_WATER_MARK_PERCENT 95
 #define TIME_GAP_WARNING_THRESHOLD_SEC 120
 #define ERR_LOG_INTERVAL_SEC 10
+#define DIAG_SILENCE_MS 10000
 
 /* Compiler optimization hints */
 #ifndef likely
@@ -123,7 +124,7 @@ static struct {
     uint64_t connections_created;
     uint64_t connections_evicted;
     uint64_t connections_expired;
-    uint64_t packets_dropped;  /* Session failures, truncation and send failures */
+    uint64_t packets_dropped;  /* Application discards, not network losses */
     uint64_t send_errors;      /* Additional send error tracking */
     uint64_t recv_errors;      /* Receive error tracking */
     uint64_t soft_errors;      /* ICMP-induced errors on server sockets (session kept) */
@@ -136,16 +137,22 @@ static struct fwd_config g_cfg;
 static bool diag_enabled;
 static struct {
     unsigned client_rx, server_tx, server_rx, client_tx;
+    unsigned client_max, server_max, over_pmtu;
+    uint64_t client_bytes, server_bytes;
+    int pmtu;
     unsigned refused, msgsize, again, intr, nobufs, other;
     unsigned rejected, truncated, send_drops;
     uint64_t client_overflow, server_overflow;
 } diag;
 static int64_t diag_start_ms, diag_last_ms, diag_max_gap;
+static uint64_t client_drops_total, server_drops_total;
+static bool rxq_available;
 
 static void proxy_conn_walk_continue(int epfd);
 static bool proxy_conn_evict_one(int epfd);
 static void proxy_conn_put(struct proxy_conn *conn, int epfd, const char *reason);
 static inline void format_client_addr(const union sockaddr_inx *addr, char *buf, size_t bufsize);
+static inline bool log_ratelimit_ok(time_t *last);
 
 static inline ssize_t udp_send_retry(int sock, const void *buf, size_t len) {
     if (sock < 0) {
@@ -365,6 +372,86 @@ static int64_t diag_ms(clockid_t clock_id) {
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+static int upstream_mtu(int fd) {
+#ifdef __linux__
+    int mtu;
+    socklen_t len = sizeof(mtu);
+    bool v6 = g_cfg.dst_addr.sa.sa_family == AF_INET6;
+    if (getsockopt(fd, v6 ? IPPROTO_IPV6 : IPPROTO_IP, v6 ? IPV6_MTU : IP_MTU, &mtu, &len) == 0 &&
+        mtu > 0)
+        return mtu;
+#else
+    (void)fd;
+#endif
+    return -1;
+}
+
+static int udp_payload_limit(int mtu) {
+    int headers = g_cfg.dst_addr.sa.sa_family == AF_INET6 ? 48 : 28;
+    return mtu > headers ? mtu - headers : -1;
+}
+
+static void diag_size(bool upstream, unsigned len) {
+    unsigned *max_len = upstream ? &diag.server_max : &diag.client_max;
+    if (len > *max_len)
+        *max_len = len;
+    if (upstream)
+        diag.server_bytes += len;
+    else
+        diag.client_bytes += len;
+}
+
+/* Aggregate counters cannot attribute a quiet upstream to one of several clients. */
+static struct {
+    int64_t duration, idle;
+    uint64_t received, submitted;
+    bool warned;
+} silence;
+
+static void diag_end_silence(const char *reason) {
+    if (silence.warned)
+        P_LOG_INFO("[%s] unix_ms=%" PRId64 " upstream_silence_ms=%" PRId64
+                   " client_rx=%" PRIu64 " server_tx=%" PRIu64 " reason=%s",
+                   reason ? "DIAG-END" : "DIAG-RECOVER", diag_ms(CLOCK_REALTIME),
+                   silence.duration, silence.received, silence.submitted, reason ? reason : "upstream_rx");
+    memset(&silence, 0, sizeof(silence));
+}
+
+static void diag_silence(int64_t elapsed, bool final) {
+    if (conn_tbl_len != 1)
+        return;
+    if (diag_max_gap > 2 * EPOLL_WAIT_TIMEOUT_MS) {
+        diag_end_silence("loop_stall");
+        return;
+    }
+    if (diag.server_rx || final) {
+        diag_end_silence(diag.server_rx ? NULL : "shutdown");
+        return;
+    }
+    struct proxy_conn *conn = list_first_entry(&g_lru_list, struct proxy_conn, lru);
+    if (!conn->server_packets)
+        return;
+    if (!diag.server_tx) {
+        /* Allow an isolated empty interval when a 1 Hz sender crosses a boundary. */
+        if (silence.duration) {
+            silence.idle += elapsed;
+            if (silence.idle >= 2000)
+                diag_end_silence("no_upstream_sends");
+        }
+        return;
+    }
+    silence.duration += elapsed + silence.idle;
+    silence.idle = 0;
+    silence.received += diag.client_rx;
+    silence.submitted += diag.server_tx;
+    if (!silence.warned && silence.duration >= DIAG_SILENCE_MS) {
+        P_LOG_WARN("[DIAG-WARN] unix_ms=%" PRId64 " upstream_silence_ms=%" PRId64
+                   " client_rx=%" PRIu64 " server_tx=%" PRIu64 " server_rx=0",
+                   diag_ms(CLOCK_REALTIME), silence.duration, silence.received, silence.submitted);
+        silence.warned = true;
+    }
+}
+
 /* One real interval, not synthetic zero samples after a long event-loop pause. */
 static int diag_tick(bool final) {
     int64_t now = diag_ms(CLOCK_MONOTONIC);
@@ -377,13 +464,19 @@ static int diag_tick(bool final) {
         int wait = (int)(1000 - elapsed);
         return wait < EPOLL_WAIT_TIMEOUT_MS ? wait : EPOLL_WAIT_TIMEOUT_MS;
     }
+    diag_silence(elapsed, final);
+    client_drops_total += diag.client_overflow;
+    server_drops_total += diag.server_overflow;
     P_LOG_INFO("[DIAG] unix_ms=%" PRId64 " span_ms=%" PRId64 " loop_gap_ms=%" PRId64
                " sessions=%u C_RX=%u S_TX=%u S_RX=%u C_TX=%u reject=%u trunc=%u send_drop=%u"
+               " C_MAX=%u S_MAX=%u C_BYTES=%" PRIu64 " S_BYTES=%" PRIu64 " PMTU=%d C_OVER_PMTU=%d"
                " C_RXQ_DROP=%" PRIu64 " S_RXQ_DROP=%" PRIu64
                " ECONNREFUSED=%u EMSGSIZE=%u EAGAIN=%u EINTR=%u ENOBUFS=%u other_err=%u%s%s",
                diag_ms(CLOCK_REALTIME), elapsed, diag_max_gap, conn_tbl_len,
                diag.client_rx, diag.server_tx, diag.server_rx, diag.client_tx,
                diag.rejected, diag.truncated, diag.send_drops,
+               diag.client_max, diag.server_max, diag.client_bytes, diag.server_bytes,
+               diag.pmtu > 0 ? diag.pmtu : -1, diag.pmtu > 0 ? (int)diag.over_pmtu : -1,
                diag.client_overflow, diag.server_overflow,
                diag.refused, diag.msgsize, diag.again, diag.intr, diag.nobufs, diag.other,
                diag_max_gap > 2 * EPOLL_WAIT_TIMEOUT_MS ? " LOOP_STALL" : "", final ? " final" : "");
@@ -402,6 +495,9 @@ static int diag_local_port(int fd) {
 }
 
 static void diag_session(struct proxy_conn *conn, const char *event) {
+    if (diag.pmtu || conn_tbl_len != 1)
+        diag.pmtu = -1;
+    diag_end_silence("session_change");
     char addr[INET6_ADDRSTRLEN] = "?";
     format_client_addr(&conn->cli_addr, addr, sizeof(addr));
     P_LOG_INFO("[DIAG-SESSION] unix_ms=%" PRId64 " event=%s client=[%s]:%d fd=%d upstream_port=%d"
@@ -412,6 +508,23 @@ static void diag_session(struct proxy_conn *conn, const char *event) {
 
 /* Count every observed error, but only log the first detail per class per interval. */
 static void diag_error(int fd, const char *op, int err, int attempted_len, bool upstream) {
+    int saved = errno;
+    int mtu = -1;
+    if (upstream && err == EMSGSIZE) {
+        static time_t last_mtu_warn;
+        bool warn = log_ratelimit_ok(&last_mtu_warn);
+        if (warn || (diag_enabled && !diag.msgsize))
+            mtu = upstream_mtu(fd);
+        if (warn) {
+            char target[INET6_ADDRSTRLEN] = "?";
+            format_client_addr(&g_cfg.dst_addr, target, sizeof(target));
+            P_LOG_WARN("[PMTU] target=[%s]:%d op=%s attempted_len=%d path_mtu=%d"
+                       " max_udp_payload=%d receive_cap=%d (-1=unknown). Check tunnel MTU and encapsulation.",
+                       target, ntohs(*port_of_sockaddr(&g_cfg.dst_addr)), op, attempted_len,
+                       mtu, udp_payload_limit(mtu), UDP_PROXY_DGRAM_CAP);
+        }
+        errno = saved;
+    }
     if (!diag_enabled)
         return;
     unsigned *count;
@@ -425,16 +538,6 @@ static void diag_error(int fd, const char *op, int err, int attempted_len, bool 
     }
     if (++*count != 1)
         return;
-    int saved = errno;
-    int mtu = -1;
-#ifdef __linux__
-    if (upstream && err == EMSGSIZE) {
-        socklen_t len = sizeof(mtu);
-        bool v6 = g_cfg.dst_addr.sa.sa_family == AF_INET6;
-        if (getsockopt(fd, v6 ? IPPROTO_IPV6 : IPPROTO_IP, v6 ? IPV6_MTU : IP_MTU, &mtu, &len) < 0)
-            mtu = -1;
-    }
-#endif
     P_LOG_INFO("[DIAG-ERROR] unix_ms=%" PRId64 " side=%s op=%s fd=%d local_port=%d"
                " errno=%d (%s) attempted_len=%d path_mtu=%d",
                diag_ms(CLOCK_REALTIME), upstream ? "server" : "client", op, fd,
@@ -454,6 +557,11 @@ static void print_statistics(time_t start_time) {
     P_LOG_INFO("  Connections expired: %" PRIu64, g_stats.connections_expired);
     P_LOG_INFO("  Connections evicted: %" PRIu64, g_stats.connections_evicted);
     P_LOG_INFO("  Packets dropped: %" PRIu64, g_stats.packets_dropped);
+    if (diag_enabled && rxq_available)
+        P_LOG_INFO("  Observed kernel RX drops: client=%" PRIu64 " server=%" PRIu64,
+                   client_drops_total, server_drops_total);
+    else
+        P_LOG_INFO("  Kernel RX drops: not collected or incomplete");
     P_LOG_INFO("  Send errors: %" PRIu64, g_stats.send_errors);
     P_LOG_INFO("  Receive errors: %" PRIu64, g_stats.recv_errors);
     P_LOG_INFO("  Soft (ICMP) errors: %" PRIu64, g_stats.soft_errors);
@@ -501,23 +609,13 @@ static void print_statistics(time_t start_time) {
         double kbps = (double)g_stats.bytes_processed / runtime / 1024.0;
         
         P_LOG_INFO("  Average throughput: %.0f packets/sec, %.2f KB/sec", pps, kbps);
-        
-        /* Performance classification */
-        if (pps > 10000) {
-            P_LOG_INFO("  Performance: EXCELLENT (>10K pps)");
-        } else if (pps > 5000) {
-            P_LOG_INFO("  Performance: GOOD (>5K pps)");
-        } else if (pps > 1000) {
-            P_LOG_INFO("  Performance: FAIR (>1K pps)");
-        } else {
-            P_LOG_INFO("  Performance: POOR (<1K pps) - consider optimization");
-        }
-        
-        /* Calculate success rate */
-        double success_rate = (double)(g_stats.packets_processed - g_stats.packets_dropped) * 100.0 / g_stats.packets_processed;
-        P_LOG_INFO("  Success rate: %.2f%% (%" PRIu64 "/%" PRIu64 ")",
-                   success_rate, g_stats.packets_processed - g_stats.packets_dropped, g_stats.packets_processed);
     }
+    if (g_stats.packets_processed > 0) {
+        uint64_t submitted = g_stats.packets_processed - g_stats.packets_dropped;
+        P_LOG_INFO("  Local submission rate: %.2f%% (%" PRIu64 "/%" PRIu64 ")",
+                   (double)submitted * 100.0 / g_stats.packets_processed, submitted, g_stats.packets_processed);
+    }
+    P_LOG_INFO("  End-to-end delivery: unknown (UDP)");
     
     P_LOG_INFO("=== End Statistics ===");
 }
@@ -835,8 +933,10 @@ static void release_ip_slot(const union sockaddr_inx *addr) {
 #ifdef __linux__
 static void diag_enable_rxq(int fd) {
     int on = 1;
-    if (setsockopt(fd, SOL_SOCKET, SO_RXQ_OVFL, &on, sizeof(on)) < 0)
+    if (setsockopt(fd, SOL_SOCKET, SO_RXQ_OVFL, &on, sizeof(on)) < 0) {
+        rxq_available = false;
         P_LOG_WARN("[DIAG] SO_RXQ_OVFL unavailable fd=%d: %s", fd, strerror(errno));
+    }
 }
 
 /* The kernel returns a cumulative 32-bit counter on subsequent received packets. */
@@ -860,6 +960,8 @@ static void diag_rx(struct mmsghdr *msgs, int n, struct proxy_conn *conn) {
         diag.client_rx += n;
     for (int i = 0; i < n; i++) {
         struct msghdr *msg = &msgs[i].msg_hdr;
+        if (!(msg->msg_flags & MSG_TRUNC))
+            diag_size(conn != NULL, msgs[i].msg_len);
         for (struct cmsghdr *c = CMSG_FIRSTHDR(msg); c; c = CMSG_NXTHDR(msg, c)) {
             if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SO_RXQ_OVFL &&
                 c->cmsg_len >= CMSG_LEN(sizeof(uint32_t))) {
@@ -1159,6 +1261,17 @@ static bool proxy_conn_evict_one(int epfd) {
 static void send_to_server(struct proxy_conn *conn, int first, int count) {
     int next = 0;
     conn->client_packets += count;
+    if (diag_enabled) {
+        /* Sample only the current window's first upstream send, never a stale route. */
+        if (!diag.pmtu)
+            diag.pmtu = conn_tbl_len == 1 ? upstream_mtu(conn->svr_sock) : -1;
+        int limit = udp_payload_limit(diag.pmtu);
+        if (limit > 0) {
+            for (int i = first; i < first + count; i++)
+                if (g_batch.client_rx[i].msg_len > (unsigned)limit)
+                    diag.over_pmtu++;
+        }
+    }
 
     if (count > 1) {
         for (int i = 0; i < count; i++) {
@@ -1231,6 +1344,7 @@ static void handle_client_data(int lsn_sock, int epfd) {
                 continue;
             }
             if (unlikely(!validate_packet(g_batch.payloads[first], msgs[first].msg_len, addr))) {
+                g_stats.packets_dropped++;
                 if (diag_enabled)
                     diag.rejected++;
                 continue;
@@ -1274,9 +1388,13 @@ static void handle_client_data(int lsn_sock, int epfd) {
 
     g_now_ts = monotonic_seconds();
 
-    if (diag_enabled)
+    g_stats.packets_processed++;
+    if (diag_enabled) {
         diag.client_rx++;
+        diag_size(false, (unsigned)r);
+    }
     if (!validate_packet(buffer, (size_t)r, &cli_addr)) {
+        g_stats.packets_dropped++;
         if (diag_enabled)
             diag.rejected++;
         return;
@@ -1426,8 +1544,10 @@ static void handle_server_data(struct proxy_conn *conn, int lsn_sock, int epfd) 
 
         g_now_ts = monotonic_seconds();
         conn->server_packets++;
-        if (diag_enabled)
+        if (diag_enabled) {
             diag.server_rx++;
+            diag_size(true, (unsigned)r);
+        }
         g_stats.packets_processed++;
         proxy_conn_mark_active(conn);
 
@@ -1677,8 +1797,10 @@ int main(int argc, char *argv[]) {
     /* Always set socket buffer sizes to optimized default (1MB) */
     set_socket_buffers(listen_sock, g_sockbuf_cap_runtime);
 #ifdef __linux__
-    if (diag_enabled)
+    if (diag_enabled) {
+        rxq_available = true;
         diag_enable_rxq(listen_sock);
+    }
 #endif
 
 #ifdef EPOLL_CLOEXEC

@@ -358,6 +358,17 @@ include endpoint addresses and ports, not payloads.
 - Compare `C_RX` (client received) with `S_TX` (submitted upstream), and `S_RX`
   (upstream received) with `C_TX` (submitted to clients). RX includes rejected
   and truncated packets. TX indicates local kernel acceptance, not remote delivery.
+- `C_MAX`, `S_MAX` and `C_BYTES`, `S_BYTES` are the largest received UDP payload
+  and total received payload bytes per direction, excluding truncated datagrams.
+  On Linux with one session, `PMTU` samples the connected upstream socket on the
+  first send of each interval. `C_OVER_PMTU` counts attempted datagrams above
+  that sample minus base IP and UDP headers. This is an estimate, not a drop
+  count. Both are `-1` when unavailable, including windows without a send.
+- After a single session has seen replies, `[DIAG-WARN]` flags roughly 10 seconds
+  of continued upstream submissions without replies. One empty second is tolerated.
+  `[DIAG-RECOVER]` reports a reply; `[DIAG-END]` ends observation without claiming
+  recovery (idle, session change, shutdown or loop stall). This is not an error
+  verdict: UDP need not be bidirectional. No session is reset by this check.
 - `reject`, `trunc`, `send_drop` count application discards. `C_RXQ_DROP` and
   `S_RXQ_DROP` are Linux socket drop deltas sampled via `SO_RXQ_OVFL`; a drop
   can only be reported on a later received packet. Zero does not rule out loss.
@@ -371,32 +382,18 @@ include endpoint addresses and ports, not payloads.
 
 ## Troubleshooting UDP Freeze/Hang Issues
 
-If you experience freeze or hang issues with `udpfwd` (especially when used with OpenVPN), the root cause is often **network packet loss** rather than a code bug.
+The two relay legs can have different path MTUs. `UDP_PROXY_DGRAM_CAP` is a
+receive buffer limit, **not** a guarantee that a datagram will fit upstream.
+On upstream `EMSGSIZE`, even without `-D`, a rate-limited `[PMTU]` warning
+reports the socket's current path MTU when available. Subtract 28 bytes for
+ordinary IPv4/UDP or 48 for IPv6/UDP, plus any IP options or extension headers.
+The resulting payload budget must also accommodate VPN encapsulation.
 
-### Symptoms
-
-- ✅ `udpfwd` logs show normal operation (no "Recycling" errors)
-- ❌ OpenVPN connection becomes broken/timeout
-- ❌ All VPN-dependent applications freeze
-- ⏱️ Requires "cool down" period to recover
-- 🌐 **Only occurs in poor network environments** (home WiFi, mobile networks)
-- ✅ **Works perfectly in good network environments** (corporate networks, wired connections)
-
-### Root Cause
-
-This is a **cascading failure** triggered by network packet loss:
-
-```
-Network packet loss (5-15%)
-  ↓
-OpenVPN keepalive timeout
-  ↓
-OpenVPN enters broken state
-  ↓
-TUN/TAP interface blocks
-  ↓
-All VPN applications freeze
-```
+For example, an IPv4 PMTU of 1456 allows 1428 bytes of UDP payload, not a
+1428-byte inner tunnel packet. A Windows OpenVPN test with a lower tunnel MTU
+had no observed `EMSGSIZE` or long reply gaps. The session and traffic also
+changed, so this does not prove MTU was the only cause. Compare timestamped
+client and relay logs with similar load before and after each change.
 
 ### Diagnosis
 
@@ -433,21 +430,12 @@ iperf3 -c your_server -u -b 10M -t 60
 
 #### Immediate (Mitigate Symptoms)
 
-1. **Optimize OpenVPN Configuration** - Add to your OpenVPN config:
+1. **Test a smaller tunnel MTU** - Example for OpenVPN Community 2.6+ over UDP,
+   not a universal default. Check the effective tunnel MTU on both peers.
+   `mssfix` affects tunneled TCP, not every UDP or ICMP packet.
    ```
-   # More aggressive keepalive
-   keepalive 5 30
-   ping-restart 60
-   
-   # Reduce MTU to minimize packet loss impact
-   mssfix 1200
-   tun-mtu 1400
-   
-   # Enable compression to reduce packet count
-   compress lz4-v2
-   
-   # Disable TLS renegotiation timeout
-   reneg-sec 0
+   tun-mtu 1316
+   mssfix 1316 mtu
    ```
 
 2. **Disable udpfwd Timeout** - Prevent premature connection recycling:

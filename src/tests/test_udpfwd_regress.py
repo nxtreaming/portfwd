@@ -130,20 +130,47 @@ def test_diagnostic_windows():
                 time.sleep(0.05)
             assert "C_RX=0 S_TX=0 S_RX=0 C_TX=0" in fwd.output(), "idle window missing"
             for i in range(20):
-                c.sendto(bytes([i]), fwd.addr())
+                c.sendto(bytes([i]) * (i + 1), fwd.addr())
             for i in range(20):
                 payload, peer = srv.recvfrom(1024)
-                assert payload == bytes([i])
+                assert payload == bytes([i]) * (i + 1)
             for i in range(7):
-                srv.sendto(bytes([i]), peer)
+                srv.sendto(bytes([i]) * (i + 1), peer)
             for i in range(7):
-                assert c.recv(1024) == bytes([i])
+                assert c.recv(1024) == bytes([i]) * (i + 1)
         finally:
             out = fwd.stop()
     rows = re.findall(r"C_RX=(\d+) S_TX=(\d+) S_RX=(\d+) C_TX=(\d+)", out)
     assert [sum(map(int, col)) for col in zip(*rows)] == [20, 20, 7, 7], out
+    sizes = re.findall(r"C_MAX=(\d+) S_MAX=(\d+) C_BYTES=(\d+) S_BYTES=(\d+)", out)
+    assert [op(map(int, col)) for op, col in zip((max, max, sum, sum), zip(*sizes))] == [20, 7, 210, 28]
+    assert re.search(r" PMTU=[1-9]\d+ C_OVER_PMTU=0\b", out), "missing loopback PMTU"
     assert "upstream_port=%d " % peer[1] in out, "wrong upstream endpoint"
     assert re.search(r"\[DIAG\] unix_ms=\d+ .* final$", out, re.M), "missing final interval"
+
+
+def test_upstream_silence_and_recovery():
+    with client() as srv, client() as c:
+        srv.settimeout(2)
+        c.settimeout(2)
+        fwd = Fwd("127.0.0.1:%d" % srv.getsockname()[1], ["-D"])
+        try:
+            c.sendto(b"hello", fwd.addr())
+            _, peer = srv.recvfrom(1024)
+            srv.sendto(b"ok", peer)
+            assert c.recv(1024) == b"ok"
+            deadline = time.monotonic() + 14
+            while time.monotonic() < deadline and "[DIAG-WARN]" not in fwd.output():
+                c.sendto(b"ping", fwd.addr())
+                assert srv.recvfrom(1024) == (b"ping", peer)
+                time.sleep(0.25)
+            assert "[DIAG-WARN]" in fwd.output(), "no warning during sustained silence"
+            srv.sendto(b"resumed", peer)
+            assert c.recv(1024) == b"resumed"
+        finally:
+            out = fwd.stop()
+    assert out.count("[DIAG-WARN]") == out.count("[DIAG-RECOVER]") == 1, out
+    assert out.count("event=CREATE") == 1, "diagnosis must not reset the session"
 
 
 def test_diagnostic_stall():
@@ -259,6 +286,8 @@ def test_per_ip_limit():
     assert sessions == 2, "expected 2 sessions with -i 2, got %d" % sessions
     assert len(got) == 2, "expected 2 forwarded packets, got %d" % len(got)
     assert re.search(r"Packets dropped: 1\b", out), "refused packet not counted exactly once"
+    assert "Local submission rate: 66.67% (2/3)" in out
+    assert "Kernel RX drops: not collected" in out
 
 
 def test_full_pool_evicts_lru():
@@ -317,6 +346,7 @@ def test_batched_client_bursts_keep_session_and_order():
 
 TESTS = [
     test_diagnostic_windows,
+    test_upstream_silence_and_recovery,
     test_diagnostic_stall,
     test_fd_leak_on_connect_failure,
     test_icmp_error_keeps_session,
