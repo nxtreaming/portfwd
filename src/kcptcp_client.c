@@ -552,12 +552,13 @@ static int handle_stealth_handshake_response(struct client_ctx *ctx, struct prox
             return -1; /* Safety guard: should never happen */
         }
         size_t remain = c->request.dlen - c->request.rpos;
-        /* Send raw data over KCP (inner AEAD removed) */
-        if (ikcp_send(c->kcp, (const char *)(c->request.data + c->request.rpos), (int)remain) < 0) {
+        uint32_t frames_sent = 0;
+        if (kcptcp_send_data_frame(c, c->request.data + c->request.rpos, remain, &frames_sent) <
+            0) {
             LOG_CONN_ERR(c, "ikcp_send buffered data failed: %s", strerror(errno));
             return -1; /* Error: close connection */
         }
-        c->kcp_tx_msgs++;
+        c->kcp_tx_msgs += frames_sent;
         c->kcp_tx_bytes += (uint64_t)remain;
         c->request.rpos = c->request.dlen; /* consumed */
     }
@@ -568,9 +569,7 @@ static int handle_stealth_handshake_response(struct client_ctx *ctx, struct prox
             LOG_CONN_ERR(c, "Missing session key before sending FIN");
             return -1; /* Safety guard */
         }
-        /* Send FIN as zero-length marker or a minimal control byte over KCP */
-        unsigned char fin = FIN_MARKER; /* simple FIN marker */
-        if (ikcp_send(c->kcp, (const char *)&fin, 1) < 0) {
+        if (kcptcp_send_fin_frame(c) < 0) {
             LOG_CONN_ERR(c, "ikcp_send FIN failed: %s", strerror(errno));
             return -1; /* Error: close connection */
         }
@@ -803,8 +802,16 @@ static void client_handle_udp_events(struct client_ctx *ctx, struct proxy_conn *
             c->kcp_rx_msgs++;
             g_perf.kcp_packets_processed++;
 
-            /* No inner AEAD: interpret 0xF1 as FIN, else raw data */
-            if (got == 1 && (unsigned char)ubuf[0] == FIN_MARKER) {
+            char *payload = NULL;
+            int plen = 0;
+            bool is_fin = false;
+            if (kcptcp_parse_frame(ubuf, got, &payload, &plen, &is_fin) != 0) {
+                LOG_CONN_WARN(c, "invalid KCP frame; closing");
+                c->state = S_CLOSING;
+                break;
+            }
+
+            if (is_fin) {
                 c->svr_in_eof = true;
                 if (!c->svr2cli_shutdown && c->response.dlen == c->response.rpos) {
                     shutdown(c->cli_sock, SHUT_WR);
@@ -812,8 +819,6 @@ static void client_handle_udp_events(struct client_ctx *ctx, struct proxy_conn *
                 }
                 continue;
             }
-            char *payload = ubuf;
-            int plen = got;
 
             /* Handle KCP data forwarding to TCP */
             int forward_result = handle_kcp_to_tcp(ctx, c, payload, plen);
@@ -1052,21 +1057,25 @@ static void client_handle_tcp_events(struct client_ctx *ctx, struct proxy_conn *
                 memcpy(c->request.data + c->request.dlen, tbuf, (size_t)rn);
                 c->request.dlen += (size_t)rn;
             } else {
-                if (ikcp_send(c->kcp, tbuf, rn) < 0) {
+                uint32_t frames_sent = 0;
+                if (kcptcp_send_data_frame(c, tbuf, (size_t)rn, &frames_sent) < 0) {
                     LOG_CONN_ERR(c, "ikcp_send data failed: %s", strerror(errno));
                     c->state = S_CLOSING;
                     break;
                 }
-                c->kcp_tx_msgs++;
+                c->kcp_tx_msgs += frames_sent;
                 c->kcp_tx_bytes += (uint64_t)rn;
             }
         }
         if (rn == 0) {
             /* TCP EOF: on handshake pending, defer FIN until ready */
             if (c->kcp_ready) {
-                unsigned char fin = FIN_MARKER;
-                (void)ikcp_send(c->kcp, (const char *)&fin, 1);
-                c->kcp_tx_msgs++;
+                if (kcptcp_send_fin_frame(c) == 0) {
+                    c->kcp_tx_msgs++;
+                } else {
+                    LOG_CONN_ERR(c, "ikcp_send FIN failed: %s", strerror(errno));
+                    c->state = S_CLOSING;
+                }
             }
             c->cli_in_eof = true;
             struct epoll_event cev = (struct epoll_event){0};
@@ -1115,7 +1124,7 @@ static void print_usage(const char *prog) {
     P_LOG_INFO("Notes:");
     P_LOG_INFO("  - PSK (-K) is required for secure handshake authentication.");
     P_LOG_INFO("  - After handshake, all KCP datagrams are obfuscated with session key.");
-    P_LOG_INFO("  - FIN is signaled as a 1-byte marker (0x%02X) carried inside KCP payload.", (unsigned)FIN_MARKER);
+    P_LOG_INFO("  - FIN is signaled as a framed KCP control payload.");
     P_LOG_INFO("  - Effective KCP MTU is chosen as configured_mtu - 28 (outer overhead).");
 }
 
@@ -1257,7 +1266,7 @@ int main(int argc, char **argv) {
     kcp_opts_set_defaults(&kopts);
     kcp_opts_apply_overrides(&kopts, kcp_mtu, kcp_nd, kcp_it, kcp_rs, kcp_nc, kcp_snd, kcp_rcv);
     P_LOG_INFO("  effective_kcp_mtu=%d (configured_mtu=%d - %d outer)", (kopts.mtu - OUTER_OVERHEAD_BYTES), kopts.mtu, OUTER_OVERHEAD_BYTES);
-    P_LOG_INFO("  FIN marker is 0x%02X inside KCP payload", (unsigned)FIN_MARKER);
+    P_LOG_INFO("  FIN is signaled as a framed KCP control payload");
 
     /* Build context for handlers */
     struct client_ctx cctx;

@@ -7,8 +7,11 @@
 #include "common.h"
 #include "kcp_common.h"
 
-/* Minimal control markers over KCP (no inner AEAD) */
-#define FIN_MARKER ((unsigned char)0xF1)
+/* Minimal framed protocol over KCP. */
+#define KCP_FRAME_DATA ((unsigned char)0x00)
+#define KCP_FRAME_FIN  ((unsigned char)0x01)
+#define KCP_FRAME_HEADER_SIZE 1
+#define KCP_FRAME_MAX_DATA (64 * 1024 - KCP_FRAME_HEADER_SIZE)
 
 /* Outer obfuscation overhead on wire: 12B nonce + 16B tag */
 #define OUTER_OVERHEAD_BYTES 28
@@ -89,6 +92,13 @@ bool kcptcp_deterministic_conv_enabled(void);
 
 /* Socket buffer sizing (no-op if bytes <= 0) */
 void set_sock_buffers_sz(int sockfd, int bytes);
+
+/* KCP payload framing helpers. DATA frames avoid collisions with FIN control frames. */
+int kcptcp_send_data_frame(struct proxy_conn *c, const void *data, size_t len,
+                           uint32_t *frames_sent);
+int kcptcp_send_fin_frame(struct proxy_conn *c);
+int kcptcp_parse_frame(char *frame, int frame_len, char **payload, int *payload_len,
+                       bool *is_fin);
 
 /* PSK parsing */
 bool parse_psk_hex32(const char *hex, uint8_t out[32]);

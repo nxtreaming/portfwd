@@ -144,7 +144,7 @@ static void print_usage(const char *prog) {
     printf("  -Z, --rl-burst <burst>    Token bucket capacity (burst) [server]\n");
 
     printf("\nNotes:\n");
-    printf("  - FIN is signaled as a 1-byte marker (0x%02X) inside KCP payload.\n", (unsigned)FIN_MARKER);
+    printf("  - FIN is signaled as a framed KCP control payload.\n");
     printf("  - Effective KCP MTU is configured_mtu - 28 (outer obfuscation overhead).\n");
     printf("  - After handshake, outer obfuscation uses per-session key.\n");
 
@@ -678,7 +678,7 @@ int main(int argc, char **argv) {
     kcp_opts_set_defaults(&kopts);
     kcp_opts_apply_overrides(&kopts, kcp_mtu, kcp_nd, kcp_it, kcp_rs, kcp_nc, kcp_snd, kcp_rcv);
     P_LOG_INFO("  effective_kcp_mtu=%d (configured_mtu=%d - %d outer)", (kopts.mtu - OUTER_OVERHEAD_BYTES), kopts.mtu, OUTER_OVERHEAD_BYTES);
-    P_LOG_INFO("  FIN marker is 0x%02X inside KCP payload", (unsigned)FIN_MARKER);
+    P_LOG_INFO("  FIN is signaled as a framed KCP control payload");
 
     while (!g_shutdown_requested) {
         /* Compute timeout from all KCP sessions */
@@ -1028,8 +1028,16 @@ int main(int argc, char **argv) {
                         if (got <= 0)
                             break;
                         c->kcp_rx_msgs++; /* Stats: KCP RX message */
-                        /* No inner AEAD: interpret 0xF1 as FIN, else raw data */
-                        if (got == 1 && (unsigned char)kbuf[0] == FIN_MARKER) {
+                        char *payload = NULL;
+                        int plen = 0;
+                        bool is_fin = false;
+                        if (kcptcp_parse_frame(kbuf, got, &payload, &plen, &is_fin) != 0) {
+                            LOG_CONN_WARN(c, "invalid KCP frame; closing");
+                            c->state = S_CLOSING;
+                            break;
+                        }
+
+                        if (is_fin) {
                             c->svr_in_eof = true;
                             if (!c->svr2cli_shutdown && c->response.dlen == c->response.rpos && c->svr_sock > 0) {
                                 shutdown(c->svr_sock, SHUT_WR);
@@ -1037,8 +1045,6 @@ int main(int argc, char **argv) {
                             }
                             continue;
                         }
-                        char *payload = kbuf;
-                        int plen = got;
 
                         c->kcp_rx_bytes += (uint64_t)plen; /* Stats: accumulate KCP RX payload bytes */
                         /* If TCP connect not completed, buffer instead of sending */
@@ -1163,25 +1169,21 @@ int main(int argc, char **argv) {
                     ssize_t rn;
                     while ((rn = recv(c->svr_sock, sbuf, sizeof(sbuf), 0)) > 0) {
                         c->tcp_rx_bytes += (uint64_t)rn; /* Stats: TCP RX */
-                        /* No inner AEAD: send raw TCP data over KCP */
-                        if (ikcp_send(c->kcp, sbuf, (int)rn) < 0) {
+                        uint32_t frames_sent = 0;
+                        if (kcptcp_send_data_frame(c, sbuf, (size_t)rn, &frames_sent) < 0) {
                             c->state = S_CLOSING;
                             break;
                         }
-                        c->kcp_tx_msgs++;
+                        c->kcp_tx_msgs += frames_sent;
                         c->kcp_tx_bytes += (uint64_t)rn;
                     }
                     if (rn == 0) {
                         /* TCP target sent EOF: send FIN/EFIN over KCP, stop
                          * further reads, allow pending KCP to flush */
-                        /* No inner AEAD: send minimal FIN marker over KCP */
-                        {
-                            unsigned char fin = FIN_MARKER;
-                            if (ikcp_send(c->kcp, (const char *)&fin, 1) < 0) {
-                                c->state = S_CLOSING;
-                            } else {
-                                c->kcp_tx_msgs++;
-                            }
+                        if (kcptcp_send_fin_frame(c) < 0) {
+                            c->state = S_CLOSING;
+                        } else {
+                            c->kcp_tx_msgs++;
                         }
                         c->svr_in_eof = true;
                         struct epoll_event tev2 = (struct epoll_event){0};

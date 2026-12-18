@@ -29,10 +29,13 @@ Written in pure C.
     Options:
       -t <seconds>       proxy session timeout (default: 60)
       -d                 run in background (daemonize)
+      -D                 log per-second UDP diagnostics (off by default)
       -o                 for IPv6 listener, set IPV6_V6ONLY
       -r                 set SO_REUSEADDR before binding listener
       -R                 set SO_REUSEPORT before binding listener
-      -H <size>          hash table size for UDP connection tracking (default: 128)
+      -C <max_conns>     maximum tracked UDP sessions (default: 64)
+      -H <size>          buckets per hash table (default: 128, independent of -C)
+      -i <max_per_ip>    sessions per source IP, across ports (default: unlimited)
       -p <pidfile>       write PID to file
       -h                 show help
 
@@ -206,7 +209,7 @@ When disabled, the server uses secure random conv IDs with a uniqueness check.
 - Wire shape (outer obfuscation): every UDP datagram on the wire is
   `[nonce 12B | ciphertext(inner) | tag 16B]`. This is a fixed 28-byte overhead per packet.
 - KCP segment header is ~24 bytes inside the ciphertext. Application payload is carried in the KCP segment body.
-- FIN signaling: there is no inner protocol anymore. A half-close is indicated by a 1-byte marker inside the KCP payload: `0xF1` (aka `FIN_MARKER`).
+- FIN signaling uses a tiny KCP payload frame: DATA frames carry TCP bytes after a 1-byte type field, while FIN is a distinct control frame. This keeps a one-byte TCP payload such as `0xF1` from being mistaken for EOF.
 - Effective KCP MTU: the project configures KCP to use `effective_mtu = configured_mtu - 28` so that the wire-level UDP payload remains within the configured MTU after adding the outer obfuscation. This avoids IP fragmentation on typical paths.
 - Stealth handshake padding and response padding are both in the range `0..15` bytes to keep overhead low while preserving length variation.
 - First-packet embed budgeting: the client computes a budget from the effective MTU so that the first UDP packet (handshake + optional embedded TCP bytes + padding + outer 28B) does not exceed the MTU.
@@ -337,8 +340,34 @@ Notes:
 ## UDP connection tracking and eviction
 
 - `udpfwd` tracks client endpoints in a hash table with idle timeout (`-t <seconds>`, default shown in `-h`).
-- When the table reaches `UDP_PROXY_MAX_CONNS`, it first recycles timed-out entries, then evicts the least recently active (LRU) connection.
-- Increase the cap via `CFLAGS` or reduce `-t` to make recycling more aggressive.
+- `-C` overrides the build-time `UDP_PROXY_MAX_CONNS` capacity. At capacity, a new session evicts the least recently active eligible session.
+- Increasing `-C` does not resize the hash tables. Each defaults to 128 buckets. If statistics show frequent collisions, increase `-H` (64 to 1,048,576).
+- `-i` enables a separate IP counter table with the same bucket count as the session table. It is not allocated when the limit is disabled. A new session over the IP limit is refused before eviction.
+
+## UDP diagnostics
+
+Run `./udpfwd -d -D -t 200 0.0.0.0:18209 192.0.2.1:17239` with your own upstream
+address. Watch `tail -F /var/log/udpfwd_18209.log` (foreground: stderr).
+Use for a limited test window: even idle seconds are logged, and session records
+include endpoint addresses and ports, not payloads.
+
+- `[DIAG]` aggregates all sessions in this process. `unix_ms` is the interval end
+  (Unix epoch milliseconds); `span_ms` and `loop_gap_ms` use the monotonic clock.
+  The latter includes normal epoll waits up to 500 ms. `LOOP_STALL` means a gap
+  over 1 s, not necessarily a software bug. A clean exit flushes a `final` window.
+- Compare `C_RX` (client received) with `S_TX` (submitted upstream), and `S_RX`
+  (upstream received) with `C_TX` (submitted to clients). RX includes rejected
+  and truncated packets. TX indicates local kernel acceptance, not remote delivery.
+- `reject`, `trunc`, `send_drop` count application discards. `C_RXQ_DROP` and
+  `S_RXQ_DROP` are Linux socket drop deltas sampled via `SO_RXQ_OVFL`; a drop
+  can only be reported on a later received packet. Zero does not rule out loss.
+- `[DIAG-SESSION]` records creation, timeout, eviction or fatal close with the
+  upstream source port. `[DIAG-ERROR]` samples the first error per class per
+  interval. Counters include failed batch attempts even if retries succeed;
+  normal receive-queue exhaustion is excluded. `attempted_len` is the current
+  send attempt, not necessarily the datagram responsible for an asynchronous
+  error. `path_mtu` is the connected socket's current MTU on EMSGSIZE. `-1`
+  means unknown or not applicable. `SO_ERROR` cannot identify an ICMP sender.
 
 ## Troubleshooting UDP Freeze/Hang Issues
 
@@ -480,10 +509,10 @@ On Linux, `tcpfwd` opportunistically uses `splice()` with a non-blocking pipe to
 ## Session key & wire behavior
 
 - PSK is used only to authenticate and encrypt the stealth handshake and the very first messages.
-- After handshake, a per-session key is used for the outer layer; there is no inner protocol.
+- After handshake, a per-session key is used for the outer layer; KCP payloads use a minimal DATA/FIN frame so control signals cannot collide with TCP bytes.
 - All UDP datagrams on the wire share the same obfuscated shape: `[nonce 12B | ciphertext | tag 16B]`.
 - To avoid fragmentation, KCP MTU is configured as `effective_mtu = configured_mtu - 28`.
-- FIN is a single byte (0xF1) carried inside KCP payload.
+- FIN is a framed KCP control payload; one-byte TCP data is sent in DATA frames.
 
 
 ## Tests

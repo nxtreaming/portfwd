@@ -243,6 +243,73 @@ bool aead_next_send_seq(struct proxy_conn *c, uint32_t *out_seq) {
     return true;
 }
 
+/* ---------------- KCP payload framing helpers ---------------- */
+int kcptcp_send_data_frame(struct proxy_conn *c, const void *data, size_t len,
+                           uint32_t *frames_sent) {
+    if (!c || !c->kcp || (!data && len > 0)) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (frames_sent)
+        *frames_sent = 0;
+
+    const unsigned char *p = (const unsigned char *)data;
+    while (len > 0) {
+        size_t chunk = len > KCP_FRAME_MAX_DATA ? KCP_FRAME_MAX_DATA : len;
+        unsigned char frame[KCP_FRAME_HEADER_SIZE + KCP_FRAME_MAX_DATA];
+        frame[0] = KCP_FRAME_DATA;
+        memcpy(frame + KCP_FRAME_HEADER_SIZE, p, chunk);
+
+        if (ikcp_send(c->kcp, (const char *)frame, (int)(chunk + KCP_FRAME_HEADER_SIZE)) < 0)
+            return -1;
+        if (frames_sent)
+            (*frames_sent)++;
+        p += chunk;
+        len -= chunk;
+    }
+
+    return 0;
+}
+
+int kcptcp_send_fin_frame(struct proxy_conn *c) {
+    if (!c || !c->kcp) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    unsigned char frame[KCP_FRAME_HEADER_SIZE] = {KCP_FRAME_FIN};
+    return ikcp_send(c->kcp, (const char *)frame, (int)sizeof(frame));
+}
+
+int kcptcp_parse_frame(char *frame, int frame_len, char **payload, int *payload_len,
+                       bool *is_fin) {
+    if (!frame || frame_len < KCP_FRAME_HEADER_SIZE || !payload || !payload_len || !is_fin) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    *payload = NULL;
+    *payload_len = 0;
+    *is_fin = false;
+
+    switch ((unsigned char)frame[0]) {
+    case KCP_FRAME_DATA:
+        *payload = frame + KCP_FRAME_HEADER_SIZE;
+        *payload_len = frame_len - KCP_FRAME_HEADER_SIZE;
+        return 0;
+    case KCP_FRAME_FIN:
+        if (frame_len != KCP_FRAME_HEADER_SIZE) {
+            errno = EPROTO;
+            return -1;
+        }
+        *is_fin = true;
+        return 0;
+    default:
+        errno = EPROTO;
+        return -1;
+    }
+}
+
 /* ---------------- Socket setup helpers ---------------- */
 int kcptcp_setup_tcp_listener(const union sockaddr_inx *addr, bool reuse_addr, bool reuse_port,
                               bool v6only, int sockbuf_bytes, int backlog) {
