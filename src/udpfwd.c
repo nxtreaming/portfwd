@@ -518,10 +518,17 @@ static void diag_error(int fd, const char *op, int err, int attempted_len, bool 
         if (warn) {
             char target[INET6_ADDRSTRLEN] = "?";
             format_client_addr(&g_cfg.dst_addr, target, sizeof(target));
+            int payload = udp_payload_limit(mtu);
             P_LOG_WARN("[PMTU] target=[%s]:%d op=%s attempted_len=%d path_mtu=%d"
                        " max_udp_payload=%d receive_cap=%d (-1=unknown). Check tunnel MTU and encapsulation.",
                        target, ntohs(*port_of_sockaddr(&g_cfg.dst_addr)), op, attempted_len,
-                       mtu, udp_payload_limit(mtu), UDP_PROXY_DGRAM_CAP);
+                       mtu, payload, UDP_PROXY_DGRAM_CAP);
+            /* OpenVPN AEAD data packets add at most 28 bytes (opcode/peer-id, 64-bit
+             * epoch packet ID, 16-byte tag) on top of the tunnel packet. */
+            if (payload > 28)
+                P_LOG_WARN("[PMTU] OpenVPN (AES-GCM/ChaCha20): set server tun-mtu <= %d"
+                           " (pushed to clients) or client 'mssfix %d mtu' to avoid fragmentation.",
+                           payload - 28, mtu);
         }
         errno = saved;
     }
@@ -721,6 +728,21 @@ static void note_send_failure(struct proxy_conn *conn, const char *what, int err
         return;
     g_stats.send_errors++;
     warn_conn_error(conn, what, err);
+}
+
+/* A pending ICMP error (port unreachable, frag needed, ...) on the connected upstream
+ * socket is returned and cleared by the next send(), and that datagram is not sent.
+ * It belongs to an earlier packet, so retry this one once instead of dropping it. */
+static ssize_t send_upstream(struct proxy_conn *conn, const void *buf, size_t len) {
+    ssize_t wr = udp_send_retry(conn->svr_sock, buf, len);
+    if (wr < 0 && is_soft_udp_errno(errno)) {
+        int err = errno;
+        diag_error(conn->svr_sock, "send", err, (int)len, true);
+        g_stats.soft_errors++;
+        warn_conn_error(conn, "send(server)", err);
+        wr = udp_send_retry(conn->svr_sock, buf, len);
+    }
+    return wr;
 }
 
 /* Returns false if the server socket is unusable and the session must be closed. */
@@ -1287,6 +1309,11 @@ static void send_to_server(struct proxy_conn *conn, int first, int count) {
             if (sent >= 0 || errno != EINTR || retries == 2)
                 break;
         }
+        /* A soft error was consumed by this call; the fallback below resends the run. */
+        if (sent < 0 && is_soft_udp_errno(errno)) {
+            g_stats.soft_errors++;
+            warn_conn_error(conn, "sendmmsg(server)", errno);
+        }
         if (sent > 0) {
             if (diag_enabled)
                 diag.server_tx += sent;
@@ -1298,8 +1325,7 @@ static void send_to_server(struct proxy_conn *conn, int first, int count) {
     /* Try the unsent packets individually so an error cannot drop the whole run. */
     for (; next < count; next++) {
         int i = first + next;
-        ssize_t wr = udp_send_retry(conn->svr_sock, g_batch.payloads[i],
-                                    g_batch.client_rx[i].msg_len);
+        ssize_t wr = send_upstream(conn, g_batch.payloads[i], g_batch.client_rx[i].msg_len);
         if (wr < 0) {
             diag_error(conn->svr_sock, "send", errno, g_batch.client_rx[i].msg_len, true);
             note_send_failure(conn, "send(server)", errno);
@@ -1412,7 +1438,7 @@ static void handle_client_data(int lsn_sock, int epfd) {
     conn->client_packets++;
 
     /* Direct send, no backlog buffering */
-    ssize_t wr = udp_send_retry(conn->svr_sock, buffer, r);
+    ssize_t wr = send_upstream(conn, buffer, r);
     if (wr < 0) {
         diag_error(conn->svr_sock, "send", errno, r, true);
         note_send_failure(conn, "send(server)", errno);
@@ -1491,13 +1517,19 @@ static void handle_server_data(struct proxy_conn *conn, int lsn_sock, int epfd) 
         int remaining = m;
         struct mmsghdr *msgp = g_batch.downstream_tx;
         int total_sent = 0;
+        int intr_retries = 0;
         while (remaining > 0) {
             int sent = sendmmsg(lsn_sock, msgp, remaining, 0);
             if (sent <= 0) {
                 int e = sent < 0 ? errno : EAGAIN;
+                if (e == EINTR && ++intr_retries < 3)
+                    continue;
+                /* A full send buffer affects the whole batch; any other error is reported
+                 * for the first datagram only, so drop just that one and send the rest. */
+                int dropped = (is_wouldblock(e) || e == EINTR) ? remaining : 1;
                 if (diag_enabled) {
                     diag_error(lsn_sock, "sendmmsg", e, msgp->msg_hdr.msg_iov->iov_len, false);
-                    diag.send_drops += remaining;
+                    diag.send_drops += dropped;
                 }
                 if (!is_temporary_errno(e)) {
                     g_stats.send_errors++;
@@ -1505,11 +1537,13 @@ static void handle_server_data(struct proxy_conn *conn, int lsn_sock, int epfd) 
                         format_client_addr(&conn->cli_addr, s_addr, sizeof(s_addr));
                         P_LOG_WARN("sendmmsg(client) FAILED for %s:%d: %s, sent=%d/%d, dropped=%d",
                                    s_addr, ntohs(*port_of_sockaddr(&conn->cli_addr)),
-                                   strerror(e), total_sent, m, remaining);
+                                   strerror(e), total_sent, m, dropped);
                     }
                 }
-                g_stats.packets_dropped += (uint64_t)remaining;
-                break;
+                g_stats.packets_dropped += (uint64_t)dropped;
+                remaining -= dropped;
+                msgp += dropped;
+                continue;
             }
             for (int k = 0; k < sent; k++)
                 g_stats.bytes_processed += msgp[k].msg_len;

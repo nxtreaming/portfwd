@@ -118,6 +118,26 @@ def test_icmp_error_keeps_session():
     assert re.search(r"\[DIAG-ERROR\].*side=server .*errno=\d+", out), "missing socket error details"
 
 
+def test_icmp_error_does_not_drop_next_packet():
+    # On loopback each upstream datagram to a dead port queues ECONNREFUSED on the
+    # connected socket before send() returns; the next send() reports and clears it.
+    dead_port = free_udp_port()
+    fwd = Fwd("127.0.0.1:%d" % dead_port, ["-D"])
+    try:
+        c = client()
+        for i in range(16):
+            c.sendto(b"x%d" % i, fwd.addr())
+        time.sleep(0.5)
+        c.close()
+    finally:
+        out = fwd.stop()
+    rows = re.findall(r"C_RX=(\d+) S_TX=(\d+)", out)
+    c_rx, s_tx = [sum(int(v) for v in col) for col in zip(*rows)]
+    assert c_rx == 16, "expected 16 client datagrams, got %d" % c_rx
+    assert s_tx == 16, "pending ICMP errors dropped %d upstream datagrams" % (16 - s_tx)
+    assert re.search(r"Packets dropped: 0\b", out), "datagram dropped after ICMP error"
+
+
 def test_diagnostic_windows():
     with client() as srv, client() as c:
         srv.settimeout(2)
@@ -350,6 +370,7 @@ TESTS = [
     test_diagnostic_stall,
     test_fd_leak_on_connect_failure,
     test_icmp_error_keeps_session,
+    test_icmp_error_does_not_drop_next_packet,
     test_server_traffic_keeps_lru_order,
     test_oversized_datagrams_not_truncated,
     test_hash_bucket_sizing,
