@@ -64,6 +64,7 @@ struct proxy_conn {
     
     /* Explicit padding to 8-byte boundary for predictable size */
     char _padding[3];
+    uint32_t rxq_drops;           /* Last SO_RXQ_OVFL sample for this upstream socket */
 };
 #else
 /* Full-featured proxy connection structure for TCP/KCP */

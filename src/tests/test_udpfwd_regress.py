@@ -100,7 +100,7 @@ def test_fd_leak_on_connect_failure():
 
 def test_icmp_error_keeps_session():
     dead_port = free_udp_port()  # nothing listens here -> ICMP port unreachable
-    fwd = Fwd("127.0.0.1:%d" % dead_port)
+    fwd = Fwd("127.0.0.1:%d" % dead_port, ["-D"])
     try:
         c = client()
         for _ in range(20):
@@ -114,6 +114,53 @@ def test_icmp_error_keeps_session():
     sessions = out.count("New UDP session")
     assert alive, "udpfwd died"
     assert sessions == 1, "expected 1 session, got %d (session torn down on ICMP error)" % sessions
+    assert re.search(r"ECONNREFUSED=[1-9]", out), "missing upstream error count"
+    assert re.search(r"\[DIAG-ERROR\].*side=server .*errno=\d+", out), "missing socket error details"
+
+
+def test_diagnostic_windows():
+    with client() as srv, client() as c:
+        srv.settimeout(2)
+        c.settimeout(2)
+        fwd = Fwd("127.0.0.1:%d" % srv.getsockname()[1], ["-D"])
+        try:
+            # First observe an idle interval, then a burst with fewer replies.
+            deadline = time.monotonic() + 3
+            while "[DIAG] unix_ms=" not in fwd.output() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert "C_RX=0 S_TX=0 S_RX=0 C_TX=0" in fwd.output(), "idle window missing"
+            for i in range(20):
+                c.sendto(bytes([i]), fwd.addr())
+            for i in range(20):
+                payload, peer = srv.recvfrom(1024)
+                assert payload == bytes([i])
+            for i in range(7):
+                srv.sendto(bytes([i]), peer)
+            for i in range(7):
+                assert c.recv(1024) == bytes([i])
+        finally:
+            out = fwd.stop()
+    rows = re.findall(r"C_RX=(\d+) S_TX=(\d+) S_RX=(\d+) C_TX=(\d+)", out)
+    assert [sum(map(int, col)) for col in zip(*rows)] == [20, 20, 7, 7], out
+    assert "upstream_port=%d " % peer[1] in out, "wrong upstream endpoint"
+    assert re.search(r"\[DIAG\] unix_ms=\d+ .* final$", out, re.M), "missing final interval"
+
+
+def test_diagnostic_stall():
+    fwd = Fwd("127.0.0.1:9", ["-D"])
+    try:
+        fwd.proc.send_signal(signal.SIGSTOP)
+        try:
+            time.sleep(1.5)
+        finally:
+            fwd.proc.send_signal(signal.SIGCONT)
+        deadline = time.monotonic() + 3
+        while "LOOP_STALL" not in fwd.output() and time.monotonic() < deadline:
+            time.sleep(0.05)
+    finally:
+        out = fwd.stop()
+    gap = re.search(r"loop_gap_ms=(\d+).*LOOP_STALL", out)
+    assert gap and int(gap[1]) > 1000, "paused forwarder reported normal event-loop timing"
 
 
 def test_server_traffic_keeps_lru_order():
@@ -137,7 +184,7 @@ def test_server_traffic_keeps_lru_order():
 
     t = threading.Thread(target=server, daemon=True)
     t.start()
-    fwd = Fwd("127.0.0.1:%d" % srv.getsockname()[1], ["-t", "3"])
+    fwd = Fwd("127.0.0.1:%d" % srv.getsockname()[1], ["-D", "-t", "3"])
     try:
         a, b = client(), client()
         a.sendto(b"A", fwd.addr())  # A becomes LRU head; only the server keeps it busy
@@ -156,6 +203,7 @@ def test_server_traffic_keeps_lru_order():
         "idle session B was never recycled (blocked behind server-active session A)"
     assert not re.search(r"Recycling 127\.0\.0\.1:%d\b" % a_port, out), \
         "server-active session A was recycled"
+    assert "event=IDLE_TIMEOUT client=[127.0.0.1]:%d " % b_port in out
 
 
 def test_oversized_datagrams_not_truncated():
@@ -188,6 +236,7 @@ def test_hash_bucket_sizing():
                            (["-C", "300", "-H", "64"], 64)]:
         fwd = Fwd("127.0.0.1:9", opts)
         out = fwd.stop()
+        assert "[DIAG" not in out, "diagnostics enabled by default"
         assert "Hash table size: %d buckets" % expected in out, "wrong bucket count for %s" % opts
 
 
@@ -267,6 +316,8 @@ def test_batched_client_bursts_keep_session_and_order():
 
 
 TESTS = [
+    test_diagnostic_windows,
+    test_diagnostic_stall,
     test_fd_leak_on_connect_failure,
     test_icmp_error_keeps_session,
     test_server_traffic_keeps_lru_order,
