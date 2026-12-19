@@ -30,6 +30,7 @@ Written in pure C.
       -t <seconds>       proxy session timeout (default: 60)
       -d                 run in background (daemonize)
       -D                 log per-second UDP diagnostics (off by default)
+      -F                 send IPv4 datagrams without DF (let smaller-MTU hops fragment them)
       -o                 for IPv6 listener, set IPV6_V6ONLY
       -r                 set SO_REUSEADDR before binding listener
       -R                 set SO_REUSEPORT before binding listener
@@ -438,7 +439,22 @@ iperf3 -c your_server -u -b 10M -t 60
    mssfix 1316 mtu
    ```
 
-2. **Disable udpfwd Timeout** - Prevent premature connection recycling:
+   OpenVPN servers usually push `tun-mtu`, which overrides the client's value;
+   set it on the server. With AEAD ciphers the outer IPv4 packet is up to
+   `tun-mtu + 56` bytes (28 IPv4/UDP + up to 28 OpenVPN), so a 1456-byte path
+   MTU allows at most `tun-mtu 1400`.
+
+2. **Fallback: clear DF on forwarded datagrams (`-F`)** - By default Linux sends
+   UDP with DF set, so a packet larger than a hop's MTU is dropped until ICMP
+   "fragmentation needed" arrives, and this repeats whenever the cached path MTU
+   expires (10 minutes by default). With `-F`, udpfwd sends IPv4 datagrams
+   without DF in both directions, so such hops fragment them instead. Fragments
+   can still be lost, so fix the tunnel MTU as well. No effect on IPv6.
+   ```bash
+   ./udpfwd -F 0.0.0.0:1194 server:1194
+   ```
+
+3. **Disable udpfwd Timeout** - Prevent premature connection recycling:
    ```bash
    ./udpfwd 0.0.0.0:1194 server:1194 -C 100 -t 0
    ```

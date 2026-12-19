@@ -138,6 +138,56 @@ def test_icmp_error_does_not_drop_next_packet():
     assert re.search(r"Packets dropped: 0\b", out), "datagram dropped after ICMP error"
 
 
+def capture_df(opts):
+    """Return the IPv4 DF bit of udpfwd's upstream and downstream datagrams, or None
+    when packet capture is unavailable (needs root for AF_PACKET)."""
+    try:
+        sniffer = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0800))
+    except (PermissionError, AttributeError):
+        return None
+    sniffer.bind(("lo", 0))
+    sniffer.settimeout(0.2)
+    srv, c = client(), client()
+    srv.settimeout(2)
+    c.settimeout(2)
+    fwd = Fwd("127.0.0.1:%d" % srv.getsockname()[1], opts)
+    try:
+        c.sendto(b"up", fwd.addr())
+        _, peer = srv.recvfrom(64)
+        srv.sendto(b"down", peer)
+        c.recv(64)
+        # Only udpfwd sends to these ports: relay -> server and relay -> client.
+        want = {srv.getsockname()[1]: "up", c.getsockname()[1]: "down"}
+        df, end = {}, time.time() + 2
+        while len(df) < len(want) and time.time() < end:
+            try:
+                ip = sniffer.recv(65535)[14:]  # skip the loopback Ethernet header
+            except socket.timeout:
+                continue
+            if len(ip) < 20 or ip[9] != 17:
+                continue
+            ihl = (ip[0] & 0x0F) * 4
+            dport = int.from_bytes(ip[ihl + 2:ihl + 4], "big")
+            if dport in want:
+                df[want[dport]] = bool(int.from_bytes(ip[6:8], "big") & 0x4000)
+        return df
+    finally:
+        fwd.stop()
+        sniffer.close()
+        srv.close()
+        c.close()
+
+
+def test_clear_df_option():
+    default = capture_df([])
+    if default is None:
+        print("  (skipped test_clear_df_option: AF_PACKET capture needs root)")
+        return
+    assert default == {"up": True, "down": True}, "expected DF by default, got %s" % default
+    cleared = capture_df(["-F"])
+    assert cleared == {"up": False, "down": False}, "expected no DF with -F, got %s" % cleared
+
+
 def test_diagnostic_windows():
     with client() as srv, client() as c:
         srv.settimeout(2)
@@ -371,6 +421,7 @@ TESTS = [
     test_fd_leak_on_connect_failure,
     test_icmp_error_keeps_session,
     test_icmp_error_does_not_drop_next_packet,
+    test_clear_df_option,
     test_server_traffic_keeps_lru_order,
     test_oversized_datagrams_not_truncated,
     test_hash_bucket_sizing,

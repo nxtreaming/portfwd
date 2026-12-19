@@ -135,6 +135,7 @@ static struct {
 } g_stats = {0};
 static struct fwd_config g_cfg;
 static bool diag_enabled;
+static bool g_clear_df;
 static struct {
     unsigned client_rx, server_tx, server_rx, client_tx;
     unsigned client_max, server_max, over_pmtu;
@@ -198,6 +199,22 @@ static inline void set_socket_buffers(int sock, int bufsize) {
         P_LOG_WARN("setsockopt(SO_RCVBUF, fd=%d, size=%d): %s", sock, bufsize, strerror(errno));
     if (setsockopt(sock, SOL_SOCKET, SO_SNDBUF, &bufsize, sizeof(bufsize)) < 0)
         P_LOG_WARN("setsockopt(SO_SNDBUF, fd=%d, size=%d): %s", sock, bufsize, strerror(errno));
+}
+
+/* -F: send IPv4 datagrams without DF. A hop with a smaller MTU then fragments them
+ * instead of dropping them and depending on ICMP "fragmentation needed", which may be
+ * filtered and is relearned every time the kernel's cached path MTU expires.
+ * IPv6 routers never fragment, so IPv6 traffic is left unchanged. On an AF_INET6
+ * dual-stack socket this applies to IPv4-mapped peers. */
+static void clear_df(int sock, const char *which) {
+#ifdef IP_MTU_DISCOVER
+    int val = IP_PMTUDISC_DONT;
+    if (setsockopt(sock, IPPROTO_IP, IP_MTU_DISCOVER, &val, sizeof(val)) < 0)
+        P_LOG_WARN("setsockopt(IP_MTU_DISCOVER=DONT, %s fd=%d): %s", which, sock, strerror(errno));
+#else
+    (void)sock;
+    (void)which;
+#endif
 }
 
 static bool parse_ulong_opt(const char *optarg, const char *opt_name,
@@ -1079,6 +1096,8 @@ static struct proxy_conn *proxy_conn_get_or_create(const union sockaddr_inx *cli
 
     /* Always set socket buffer sizes for connection socket (same as listen socket) */
     set_socket_buffers(svr_sock, g_sockbuf_cap_runtime);
+    if (g_clear_df && g_cfg.dst_addr.sa.sa_family == AF_INET)
+        clear_df(svr_sock, "upstream");
 #ifdef __linux__
     if (diag_enabled)
         diag_enable_rxq(svr_sock);
@@ -1634,6 +1653,8 @@ static void show_help(const char *prog) {
     P_LOG_INFO("  %s [::]:10000 [2001:db8::1]:20000", prog);
     P_LOG_INFO("Options:");
     P_LOG_INFO("  -D               log per-second traffic, socket errors and session events");
+    P_LOG_INFO("  -F               send IPv4 datagrams without DF: a smaller-MTU hop fragments them");
+    P_LOG_INFO("                   instead of dropping them (fallback for a too-large tunnel MTU)");
     P_LOG_INFO("  -t <seconds>     proxy session timeout (default: %u)", DEFAULT_CONN_TIMEOUT_SEC);
     P_LOG_INFO("  -S <bytes>       SO_RCVBUF/SO_SNDBUF for sockets (default: %d = 1MB)",
                UDP_PROXY_SOCKBUF_CAP);
@@ -1669,7 +1690,7 @@ int main(int argc, char *argv[]) {
 
     /* Parse command line arguments */
     int opt;
-    while ((opt = getopt(argc, argv, "hdDvRr6p:i:t:S:C:B:H:")) != -1) {
+    while ((opt = getopt(argc, argv, "hdDFvRr6p:i:t:S:C:B:H:")) != -1) {
         switch (opt) {
         case 't': {
             unsigned long v;
@@ -1682,6 +1703,13 @@ int main(int argc, char *argv[]) {
             break;
         case 'D':
             diag_enabled = true;
+            break;
+        case 'F':
+#ifdef IP_MTU_DISCOVER
+            g_clear_df = true;
+#else
+            P_LOG_WARN("-F is not supported on this platform, ignoring");
+#endif
             break;
         case 'v':
             /* verbose, placeholder */
@@ -1830,6 +1858,15 @@ int main(int argc, char *argv[]) {
     set_nonblock(listen_sock);
     /* Always set socket buffer sizes to optimized default (1MB) */
     set_socket_buffers(listen_sock, g_sockbuf_cap_runtime);
+    if (g_clear_df) {
+        if (g_cfg.listen_addr.sa.sa_family == AF_INET || !g_cfg.v6only)
+            clear_df(listen_sock, "listener");
+        if (g_cfg.dst_addr.sa.sa_family == AF_INET)
+            P_LOG_INFO("-F: IPv4 datagrams are sent without DF; oversized packets are fragmented"
+                       " in the network instead of dropped. Fix the tunnel MTU for best results.");
+        else
+            P_LOG_WARN("-F has no effect on the IPv6 upstream (IPv6 routers never fragment)");
+    }
 #ifdef __linux__
     if (diag_enabled) {
         rxq_available = true;
